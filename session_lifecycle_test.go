@@ -38,6 +38,11 @@ func lifecycleWriteFrame(conn net.Conn, payload string) error {
 // reproduce shutdown. The fixture implements no order or account operations.
 func lifecycleGateway(t *testing.T, handshakeReply string) (string, int, <-chan error, <-chan struct{}) {
 	t.Helper()
+	return lifecycleGatewayUntilClose(t, handshakeReply, nil)
+}
+
+func lifecycleGatewayUntilClose(t *testing.T, handshakeReply string, remoteClose <-chan struct{}) (string, int, <-chan error, <-chan struct{}) {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +88,11 @@ func lifecycleGateway(t *testing.T, handshakeReply string) (string, int, <-chan 
 		}
 		if err = lifecycleReadFrame(conn); err != nil {
 			result <- err
+			return
+		}
+		if remoteClose != nil {
+			<-remoteClose
+			result <- nil
 			return
 		}
 		_, err = io.Copy(io.Discard, conn)
@@ -161,20 +171,27 @@ func TestLifecycleCanceledDial(t *testing.T) {
 	}
 }
 
-func TestLifecycleRejectsClientReuse(t *testing.T) {
-	host, port, finished, _ := lifecycleGateway(t, "180\x0020261026 09:30:00 EST\x00")
-	client := NewEClient(&Wrapper{})
-	if err := client.Connect(host, port, 15); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Disconnect(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-finished; err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Connect(host, port, 15); err == nil {
-		t.Fatal("reused a disposed session")
+func TestLifecycleReconnectSameClient(t *testing.T) {
+	var calls atomic.Int32
+	client := NewEClient(&lifecycleWrapper{closed: func() { calls.Add(1) }})
+	for i := range 20 {
+		host, port, finished, _ := lifecycleGateway(t, fmt.Sprintf("%d\x0020261026 09:30:00 EST\x00", []int{180, MAX_CLIENT_VER}[i%2]))
+		if err := client.Connect(host, port, 15); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Connect(host, port, 15); !errors.Is(err, ALREADY_CONNECTED) {
+			t.Errorf("duplicate connect: %v", err)
+		}
+		client.ReqCurrentTime()
+		if err := client.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-finished; err != nil {
+			t.Fatal(err)
+		}
+		if got := calls.Load(); got != int32(i+1) {
+			t.Fatalf("after %d sessions got %d close callbacks", i+1, got)
+		}
 	}
 }
 
@@ -183,7 +200,7 @@ type lifecycleWriteFailure struct{}
 func (lifecycleWriteFailure) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestLifecycleRequesterWriteFailureDoesNotJoinItself(t *testing.T) {
-	client := NewEClient(&Wrapper{})
+	client := NewEClient(&Wrapper{}).ready.Load()
 	client.writer = bufio.NewWriterSize(lifecycleWriteFailure{}, 1)
 	atomic.StoreInt32(&client.conn.isConnected, 1)
 	client.setConnState(CONNECTED)
@@ -199,33 +216,40 @@ func TestLifecycleRequesterWriteFailureDoesNotJoinItself(t *testing.T) {
 	if client.ctx.Err() == nil {
 		t.Fatal("writer failure did not cancel session")
 	}
-	if err := client.Disconnect(); err != nil {
+	if err := client.disconnect(); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestLifecycleWriteDoesNotReconnectRawTCP(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = listener.Close() }()
-	host, portText, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
+	conn := &Connection{wrapper: &Wrapper{}}
+	addr := listener.Addr().(*net.TCPAddr)
+	if err := conn.connectContext(context.Background(), addr.IP.String(), addr.Port); err != nil {
 		t.Fatal(err)
 	}
-	port, err := strconv.Atoi(portText)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn := &Connection{wrapper: &Wrapper{}, host: host, port: port}
 	defer func() { _ = conn.disconnect() }()
-	if _, err := conn.Write([]byte("must not start a raw connection")); err == nil {
-		t.Fatal("Write created a new TCP connection without an API handshake")
+	peer, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if conn.getConn() != nil {
-		t.Fatal("Write changed the session socket")
+	defer func() { _ = peer.Close() }()
+	// Keep the listener available for a redial while forcing the original write to fail.
+	original := conn.getConn()
+	if err := original.Close(); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := conn.Write([]byte("must not replay on a raw socket")); err == nil {
+		t.Fatal("write failure was hidden")
+	}
+	if conn.getConn() != original {
+		t.Fatal("Write replaced the session socket")
+	}
+
 }
 
 type lifecycleWrapper struct {
@@ -266,13 +290,81 @@ func TestLifecycleConcurrentAndReentrantDisconnect(t *testing.T) {
 	}
 }
 
-func TestLifecycleRejectsConnectAfterEarlyDisconnect(t *testing.T) {
-	client := NewEClient(&Wrapper{})
+func TestLifecycleRetryAfterFailedHandshake(t *testing.T) {
+	var calls atomic.Int32
+	client := NewEClient(&lifecycleWrapper{closed: func() { calls.Add(1) }})
 	if err := client.Disconnect(); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Connect("127.0.0.1", 1, 15); err == nil {
-		t.Fatal("started a connection after client disposal")
+	host, port, finished, _ := lifecycleGateway(t, "")
+	if err := client.Connect(host, port, 15); !errors.Is(err, io.EOF) {
+		t.Fatalf("handshake error: %v", err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("got %d close callbacks before startup", got)
+	}
+	host, port, finished, _ = lifecycleGateway(t, "180\x0020261026 09:30:00 EST\x00")
+	if err := client.Connect(host, port, 15); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("got %d callbacks for one established session", got)
+	}
+}
+
+// Exercise a common wrapper pattern: redial the same EClient from the old
+// session's ConnectionClosed callback after the gateway drops the socket.
+func TestLifecycleReconnectFromRemoteCloseCallback(t *testing.T) {
+	drop := make(chan struct{})
+	var closeDrop sync.Once
+	defer closeDrop.Do(func() { close(drop) })
+	host, port, oldDone, _ := lifecycleGatewayUntilClose(t, "180\x0020261026 09:30:00 EST\x00", drop)
+	newHost, newPort, newDone, _ := lifecycleGateway(t, fmt.Sprintf("%d\x0020261026 09:30:00 EST\x00", MAX_CLIENT_VER))
+	reconnected := make(chan error, 1)
+	var calls atomic.Int32
+	wrapper := &lifecycleWrapper{}
+	client := NewEClient(wrapper)
+	wrapper.closed = func() {
+		if calls.Add(1) == 1 {
+			reconnected <- client.Connect(newHost, newPort, 15)
+		}
+	}
+	firstCtx := client.Ctx()
+	if err := client.Connect(host, port, 15); err != nil {
+		t.Fatal(err)
+	}
+	closeDrop.Do(func() { close(drop) })
+	select {
+	case err := <-reconnected:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconnect from ConnectionClosed did not finish")
+	}
+	if firstCtx.Err() == nil || client.Ctx().Err() != nil || !client.IsConnected() || client.ServerVersion() != MAX_CLIENT_VER {
+		t.Fatal("replacement session did not survive old session shutdown")
+	}
+	if err := client.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-oldDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-newDone; err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("close callbacks: %d", calls.Load())
 	}
 }
 

@@ -53,14 +53,16 @@ func (cs ConnState) String() string {
 // MsgEncoder efficiently encodes messages for IB API
 type MsgEncoder struct {
 	buf     bytes.Buffer
-	eClient *EClient
+	session *clientSession
 }
 
 // NewMsgEncoder creates a new MsgEncoder with an initial number of fields and server version
 func NewMsgEncoder(nFields int, eClient *EClient) *MsgEncoder {
-	me := &MsgEncoder{
-		eClient: eClient,
-	}
+	return eClient.ready.Load().newMsgEncoder(nFields)
+}
+
+func (c *clientSession) newMsgEncoder(nFields int) *MsgEncoder {
+	me := &MsgEncoder{session: c}
 	me.buf.Grow(8*nFields + 4)
 
 	// Reserve 4 bytes for the message size header
@@ -70,7 +72,7 @@ func NewMsgEncoder(nFields int, eClient *EClient) *MsgEncoder {
 
 // encodeMsgID encodes a message ID with appropriate format based on server version
 func (me *MsgEncoder) encodeMsgID(msgID int64) *MsgEncoder {
-	if me.eClient.serverVersion >= MIN_SERVER_VER_PROTOBUF {
+	if me.session.serverVersion >= MIN_SERVER_VER_PROTOBUF {
 		// Encode as raw int (4 bytes, byte-swapped)
 		me.encodeRawInt64(msgID)
 	} else {
@@ -255,7 +257,7 @@ func (me *MsgEncoder) Bytes() []byte {
 
 	if msgSize > MAX_MSG_LEN {
 		log.Error().Int("msgSize", msgSize).Msg("Message size exceeds maximum allowed size")
-		me.eClient.wrapper.Error(NO_VALID_ID, currentTimeMillis(), BAD_LENGTH.Code, BAD_LENGTH.Msg, "")
+		me.session.wrapper.Error(NO_VALID_ID, currentTimeMillis(), BAD_LENGTH.Code, BAD_LENGTH.Msg, "")
 		return nil
 	}
 
@@ -274,11 +276,19 @@ func (me *MsgEncoder) Reset() {
 
 // EClient is the main struct to use from API user's point of view.
 type EClient struct {
-	connectStarted       atomic.Bool
+	mu                   sync.Mutex
+	wrapper              EWrapper
+	connectOptions       string
+	optionalCapabilities string
+	// active includes the in-flight handshake. ready is the last session safe
+	// for request encoders to read (its negotiated fields are immutable).
+	active *clientSession
+	ready  atomic.Pointer[clientSession]
+}
+
+type clientSession struct {
 	disconnectOnce       sync.Once
 	disconnectErr        error
-	host                 string
-	port                 int
 	clientID             int64
 	connectOptions       string
 	optionalCapabilities string
@@ -289,60 +299,42 @@ type EClient struct {
 	writer               *bufio.Writer
 	scanner              *bufio.Scanner
 	wrapper              EWrapper
-	decoder              *EDecoder
 	reqChan              chan []byte
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	extraAuth            bool
 	wg                   sync.WaitGroup
-	watchOnce            sync.Once
-	err                  error
 }
 
-// NewEClient returns a new Eclient.
+// NewEClient returns a reusable API client.
 func NewEClient(wrapper EWrapper) *EClient {
 	if wrapper == nil {
 		wrapper = &Wrapper{}
 	}
 	c := &EClient{wrapper: wrapper}
-	c.reset()
-
+	ctx, cancel := context.WithCancel(context.Background())
+	c.ready.Store(newClientSession(wrapper, ctx, cancel))
 	return c
 }
 
-func (c *EClient) reset() {
-
-	c.host = ""
-	c.port = -1
-	c.clientID = -1
-	c.connectOptions = ""
-	c.optionalCapabilities = ""
-	c.extraAuth = false
-	c.conn = &Connection{wrapper: c.wrapper}
-	c.serverVersion = -1
-	c.connTime = ""
-
-	// writer
-	c.writer = bufio.NewWriter(c.conn)
-	// init scanner
-	c.scanner = bufio.NewScanner(c.conn)
-	c.scanner.Split(scanFields)
-	c.scanner.Buffer(make([]byte, 4096), MAX_MSG_LEN)
-
-	c.reqChan = make(chan []byte, 10)
-
-	c.ctx, c.cancel = context.WithCancel(context.Background())
-
-	c.wg = sync.WaitGroup{}
-	c.err = nil
-
-	c.watchOnce = sync.Once{}
-
-	c.setConnState(DISCONNECTED)
-	c.connectOptions = ""
+func newClientSession(wrapper EWrapper, ctx context.Context, cancel context.CancelFunc) *clientSession {
+	conn := &Connection{wrapper: wrapper}
+	scanner := bufio.NewScanner(conn)
+	scanner.Split(scanFields)
+	scanner.Buffer(make([]byte, 4096), MAX_MSG_LEN)
+	return &clientSession{
+		wrapper:       wrapper,
+		conn:          conn,
+		serverVersion: -1,
+		writer:        bufio.NewWriter(conn),
+		scanner:       scanner,
+		reqChan:       make(chan []byte, 10),
+		ctx:           ctx,
+		cancel:        cancel,
+	}
 }
 
-func (c *EClient) setConnState(state ConnState) {
+func (c *clientSession) setConnState(state ConnState) {
 	cs := ConnState(atomic.LoadInt32(&c.connState))
 	atomic.StoreInt32(&c.connState, int32(state))
 	log.Debug().Stringer("from", cs).Stringer("to", state).Msg("connection state changed")
@@ -350,7 +342,7 @@ func (c *EClient) setConnState(state ConnState) {
 
 // request is a goroutine that will get the req from reqChan and send it to TWS.
 // The caller must call c.wg.Add(1) before starting this goroutine.
-func (c *EClient) request() {
+func (c *clientSession) request() {
 	log.Debug().Msg("requester started")
 	defer log.Debug().Msg("requester ended")
 
@@ -385,7 +377,7 @@ func (c *EClient) request() {
 	}
 }
 
-func (c *EClient) validateInvalidSymbols(host string) error {
+func (c *clientSession) validateInvalidSymbols(host string) error {
 	if host != "" && !isASCIIPrintable(host) {
 		return errors.New(host)
 	}
@@ -398,7 +390,7 @@ func (c *EClient) validateInvalidSymbols(host string) error {
 	return nil
 }
 
-func (c *EClient) useProtoBuf(msgID int64) bool {
+func (c *clientSession) useProtoBuf(msgID int64) bool {
 	if version, exists := PROTOBUF_MSG_IDS[msgID]; exists {
 		return version <= c.serverVersion
 	}
@@ -406,7 +398,7 @@ func (c *EClient) useProtoBuf(msgID int64) bool {
 }
 
 // startAPI initiates the message exchange between the client application and the TWS/IB Gateway.
-func (c *EClient) startAPI() error {
+func (c *clientSession) startAPI() error {
 
 	if c.useProtoBuf(START_API) {
 		return c.startApiProtoBuf(createStartApiRequestProto(c.clientID, c.optionalCapabilities))
@@ -450,14 +442,14 @@ func (c *EClient) startAPI() error {
 	return nil
 }
 
-func (c *EClient) startApiProtoBuf(startApiRequestProto *protobuf.StartApiRequest) error {
+func (c *clientSession) startApiProtoBuf(startApiRequestProto *protobuf.StartApiRequest) error {
 
 	if !c.conn.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return NOT_CONNECTED
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(START_API + PROTOBUF_MSG_ID)
 
@@ -482,44 +474,81 @@ func (c *EClient) startApiProtoBuf(startApiRequestProto *protobuf.StartApiReques
 }
 
 // Connect must be called before any other.
-// An EClient is single-use; create a fresh client for each connection attempt.
-// Reusing a disconnected client is rejected instead of resetting live watcher state.
+// The same client can reconnect after a failed attempt or a disconnect.
 // Wait for NextValidID before sending requests; Connect returning alone does not
 // indicate that TWS has completed session initialization.
 func (c *EClient) Connect(host string, port int, clientID int64) error {
 	return c.ConnectContext(context.Background(), host, port, clientID)
 }
 
-// ConnectContext bounds dialing and the API handshake. Each client is one session.
-// The context does not govern a successfully established session; use Disconnect
-// to close it. Create a new EClient after any failed or completed attempt.
+// ConnectContext uses ctx for the dial and handshake. After startup, use
+// Disconnect to close the session. To interrupt startup, cancel ctx and wait
+// for ConnectContext to return before calling Disconnect.
 func (c *EClient) ConnectContext(ctx context.Context, host string, port int, clientID int64) error {
-	if !c.connectStarted.CompareAndSwap(false, true) {
-		return fmt.Errorf("EClient is single-use: create a new EClient for each connection attempt")
+	_, err := c.connect(ctx, host, port, clientID)
+	return err
+}
+
+func (client *EClient) connect(ctx context.Context, host string, port int, clientID int64) (*clientSession, error) {
+	client.mu.Lock()
+	if client.active != nil && ConnState(atomic.LoadInt32(&client.active.connState)) != DISCONNECTED {
+		client.mu.Unlock()
+		client.wrapper.Error(NO_VALID_ID, currentTimeMillis(), ALREADY_CONNECTED.Code, ALREADY_CONNECTED.Msg, "")
+		return nil, ALREADY_CONNECTED
+	}
+	// The context returned by Ctx before the first Connect belongs to the first attempt.
+	idle := client.ready.Load()
+	lifetime, cancel := idle.ctx, idle.cancel
+	if client.active != nil {
+		lifetime, cancel = context.WithCancel(context.Background())
+	}
+	c := newClientSession(client.wrapper, lifetime, cancel)
+	c.clientID = clientID
+	c.connectOptions = client.connectOptions
+	c.optionalCapabilities = client.optionalCapabilities
+	c.setConnState(CONNECTING)
+	client.active = c
+	client.mu.Unlock()
+
+	if err := c.handshake(ctx, host, port); err != nil {
+		c.cancel()
+		_ = c.conn.disconnect()
+		c.setConnState(DISCONNECTED)
+		return nil, err
 	}
 
-	if c.IsConnected() {
-		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), ALREADY_CONNECTED.Code, ALREADY_CONNECTED.Msg, "")
-		return ALREADY_CONNECTED
-	}
+	// Register startup work before publishing the session. A close can then
+	// wait safely even while EReader is registering its goroutines.
+	c.wg.Add(1)
+	c.setConnState(CONNECTED)
+	client.ready.Store(c)
+	c.wg.Add(1)
+	go c.request()
+	decoder := &EDecoder{wrapper: c.wrapper, serverVersion: c.serverVersion}
+	EReader(c.ctx, c.cancel, c.scanner, decoder, &c.wg)
+	c.wg.Done()
+	c.wrapper.ConnectAck()
+	go func() {
+		<-c.ctx.Done()
+		if err := c.disconnect(); err != nil {
+			log.Error().Err(err).Msg("Disconnect error in watcher")
+		}
+	}()
+	log.Debug().Msg("IB Client Connected!")
+	return c, nil
+}
 
+func (c *clientSession) handshake(ctx context.Context, host string, port int) error {
 	if err := c.validateInvalidSymbols(host); err != nil {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), INVALID_SYMBOL.Code, INVALID_SYMBOL.Msg+err.Error(), "")
 		return err
 	}
 
-	c.host = host
-	c.port = port
-	c.clientID = clientID
-
-	c.setConnState(CONNECTING)
-
 	// Connecting to IB server
-	log.Info().Str("host", host).Int("port", port).Int64("clientID", clientID).Msg("Connecting to IB server")
-	if err := c.conn.connectContext(ctx, c.host, c.port); err != nil {
+	log.Info().Str("host", host).Int("port", port).Int64("clientID", c.clientID).Msg("Connecting to IB server")
+	if err := c.conn.connectContext(ctx, host, port); err != nil {
 		log.Error().Err(CONNECT_FAIL).Msg("Connection fail")
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), CONNECT_FAIL.Code, CONNECT_FAIL.Msg, "")
-		c.reset()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -531,13 +560,7 @@ func (c *EClient) ConnectContext(ctx context.Context, host string, port int, cli
 		_ = socket.SetDeadline(deadline)
 	}
 	stopCancel := context.AfterFunc(ctx, func() { _ = socket.Close() })
-	connected := false
-	defer func() {
-		stopCancel()
-		if !connected {
-			_ = c.Disconnect()
-		}
-	}()
+	defer stopCancel()
 
 	// HandShake with the TWS or GateWay to ensure the version,
 	log.Debug().Msg("Handshake with TWS or GateWay")
@@ -597,67 +620,33 @@ func (c *EClient) ConnectContext(ctx context.Context, host string, port int, cli
 	c.connTime = string(serverInfo[1])
 	log.Info().Int("serverVersion", v).Str("connectionTime", c.connTime).Msg("Handshake completed")
 
-	// init decoder
-	c.decoder = &EDecoder{wrapper: c.wrapper, serverVersion: c.serverVersion}
-
-	//start Ereader
-	// Called synchronously (not `go EReader(...)`) so that its internal
-	// wg.Add calls for the scan/decode goroutines happen before Connect()
-	// proceeds, closing the race where an immediate Disconnect() could call
-	// wg.Wait() before those goroutines registered themselves.
-	EReader(c.ctx, c.cancel, c.scanner, c.decoder, &c.wg)
-
-	// start requester
-	// wg.Add must happen here, before the goroutine starts, not inside
-	// request() itself - otherwise a Disconnect() racing right after Connect()
-	// could call wg.Wait() before request() registers, then reset() would hand
-	// out a new ctx/reqChan/wg while this stale goroutine is still starting.
-	c.wg.Add(1)
-	go c.request()
-
-	// startAPI
-	c.setConnState(CONNECTED)
 	if err := c.startAPI(); err != nil {
 		return err
 	}
-
-	c.wrapper.ConnectAck()
-
-	// 4) Launch the shutdown watcher exactly once
-	c.watchOnce.Do(func() {
-		go func() {
-			<-c.ctx.Done() // waits for c.cancel()
-			if err := c.Disconnect(); err != nil {
-				log.Error().Err(err).Msg("Disconnect error in watcher")
-			}
-		}()
-	})
-
 	if !stopCancel() {
 		return ctx.Err()
 	}
-	if err := socket.SetDeadline(time.Time{}); err != nil {
-		return err
-	}
-	connected = true
-	log.Debug().Msg("IB Client Connected!")
-
-	return nil
+	return socket.SetDeadline(time.Time{})
 }
 
 // ConnectWithGracefulShutdown connects and sets up signal handling for graceful shutdown.
 // This is a convenience for simple apps. Advanced users should handle signals themselves.
 func (c *EClient) ConnectWithGracefulShutdown(host string, port int, clientID int64) error {
-	err := c.Connect(host, port, clientID)
+	session, err := c.connect(context.Background(), host, port, clientID)
 	if err != nil {
 		return err
 	}
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		<-sigChan
+		defer signal.Stop(sigChan)
+		select {
+		case <-session.ctx.Done():
+			return
+		case <-sigChan:
+		}
 		log.Warn().Msg("detected termination signal, shutting down gracefully")
-		if err := c.Disconnect(); err != nil {
+		if err := session.disconnect(); err != nil {
 			log.Error().Err(err).Msg("error disconnecting on termination signal")
 		}
 		os.Exit(0)
@@ -671,18 +660,21 @@ func (c *EClient) ConnectWithGracefulShutdown(host string, port int, clientID in
 // wait for it to return before calling Disconnect. Concurrent Disconnect calls
 // are supported once connection establishment has returned.
 func (c *EClient) Disconnect() error {
+	return c.ready.Load().disconnect()
+}
+
+func (c *clientSession) disconnect() error {
 	closed := false
 	c.disconnectOnce.Do(func() {
-		c.connectStarted.Store(true)
-		c.setConnState(DISCONNECTED)
+		if ConnState(atomic.LoadInt32(&c.connState)) != CONNECTED {
+			return
+		}
 		c.cancel()
 		c.disconnectErr = c.conn.disconnect()
 		c.wg.Wait()
-		// Session fields stay immutable after shutdown. A fresh EClient owns
-		// the next handshake, so the old watcher cannot observe replacement state.
+		c.setConnState(DISCONNECTED)
 		closed = true
 	})
-	// Run callbacks after Once completes so a callback may call Disconnect.
 	if closed {
 		c.wrapper.ConnectionClosed()
 	}
@@ -690,38 +682,59 @@ func (c *EClient) Disconnect() error {
 }
 
 func (c *EClient) Ctx() context.Context {
-	return c.ctx
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active != nil {
+		return c.active.ctx
+	}
+	return c.ready.Load().ctx
 }
 
-// IsConnected checks connection to TWS or GateWay.
-func (c *EClient) IsConnected() bool {
+// IsConnected checks connection to TWS or Gateway.
+func (c *EClient) IsConnected() bool { return c.ready.Load().IsConnected() }
+
+func (c *clientSession) IsConnected() bool {
 	return c.conn.IsConnected() && ConnState(atomic.LoadInt32(&c.connState)) == CONNECTED
 }
 
-// OptionalCapabilities returns the Optional Capabilities.
+// enqueue releases blocked callers when this session stops consuming requests.
+func (c *clientSession) enqueue(payload []byte) {
+	select {
+	case c.reqChan <- payload:
+	case <-c.ctx.Done():
+		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
+	}
+}
+
+// OptionalCapabilities returns the configured optional capabilities.
 func (c *EClient) OptionalCapabilities() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.optionalCapabilities
 }
 
-// SetOptionalCapabilities setup the Optional Capabilities.
+// SetOptionalCapabilities configures the capabilities advertised on the next handshake.
 func (c *EClient) SetOptionalCapabilities(optCapts string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.optionalCapabilities = optCapts
 }
 
-// SetConnectionOptions setup the Connection Options.
+// SetConnectionOptions configures the options for a subsequent handshake.
 func (c *EClient) SetConnectionOptions(connectOptions string) {
-
-	if c.IsConnected() {
+	c.mu.Lock()
+	if c.active != nil && ConnState(atomic.LoadInt32(&c.active.connState)) != DISCONNECTED {
+		c.mu.Unlock()
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), ALREADY_CONNECTED.Code, ALREADY_CONNECTED.Msg, "")
 		return
 	}
-
 	c.connectOptions = connectOptions
+	c.mu.Unlock()
 }
 
 // ReqCurrentTime asks the current system time on the server side.
-func (c *EClient) ReqCurrentTime() {
-
+func (client *EClient) ReqCurrentTime() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_CURRENT_TIME) {
 		c.reqCurrentTimeProtoBuf(createCurrentTimeRequestProto())
 		return
@@ -734,21 +747,21 @@ func (c *EClient) ReqCurrentTime() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_CURRENT_TIME).encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqCurrentTimeProtoBuf(currentTimeRequestProto *protobuf.CurrentTimeRequest) {
+func (c *clientSession) reqCurrentTimeProtoBuf(currentTimeRequestProto *protobuf.CurrentTimeRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_CURRENT_TIME + PROTOBUF_MSG_ID)
 
@@ -760,11 +773,12 @@ func (c *EClient) reqCurrentTimeProtoBuf(currentTimeRequestProto *protobuf.Curre
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ServerVersion returns the version of the TWS instance to which the API application is connected.
-func (c *EClient) ServerVersion() Version {
+func (client *EClient) ServerVersion() Version {
+	c := client.ready.Load()
 	return c.serverVersion
 }
 
@@ -775,8 +789,8 @@ func (c *EClient) ServerVersion() Version {
 // 3 = WARNING
 // 4 = INFORMATION
 // 5 = DETAIL
-func (c *EClient) SetServerLogLevel(logLevel int64) {
-
+func (client *EClient) SetServerLogLevel(logLevel int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(SET_SERVER_LOGLEVEL) {
 		c.setServerLogLevelProtoBuf(createSetServerLogLevelRequestProto(logLevel))
 		return
@@ -789,21 +803,21 @@ func (c *EClient) SetServerLogLevel(logLevel int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(SET_SERVER_LOGLEVEL).encodeInt(VERSION).encodeInt64(logLevel)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) setServerLogLevelProtoBuf(SetServerLogLevelRequest *protobuf.SetServerLogLevelRequest) {
+func (c *clientSession) setServerLogLevelProtoBuf(SetServerLogLevelRequest *protobuf.SetServerLogLevelRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(SET_SERVER_LOGLEVEL + PROTOBUF_MSG_ID)
 
@@ -815,11 +829,12 @@ func (c *EClient) setServerLogLevelProtoBuf(SetServerLogLevelRequest *protobuf.S
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ConnectionTime is the time the API application made a connection to TWS.
-func (c *EClient) TWSConnectionTime() string {
+func (client *EClient) TWSConnectionTime() string {
+	c := client.ready.Load()
 	return c.connTime
 }
 
@@ -837,8 +852,8 @@ func (c *EClient) TWSConnectionTime() string {
 // Do not enter any genericTicklist values if you use snapshots.
 // regulatorySnapshot: With the US Value Snapshot Bundle for stocks, regulatory snapshots are available for 0.01 USD each.
 // mktDataOptions is for internal use only.Use default value XYZ.
-func (c *EClient) ReqMktData(reqID int64, contract *Contract, genericTickList string, snapshot bool, regulatorySnapshot bool, mktDataOptions []TagValue) {
-
+func (client *EClient) ReqMktData(reqID int64, contract *Contract, genericTickList string, snapshot bool, regulatorySnapshot bool, mktDataOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_MKT_DATA) {
 		c.reqMarketDataProtoBuf(createMarketDataRequestProto(reqID, contract, genericTickList, snapshot, regulatorySnapshot, mktDataOptions))
 		return
@@ -864,7 +879,7 @@ func (c *EClient) ReqMktData(reqID int64, contract *Contract, genericTickList st
 
 	const VERSION = 11
 
-	me := NewMsgEncoder(30, c)
+	me := c.newMsgEncoder(30)
 
 	me.encodeMsgID(REQ_MKT_DATA).encodeInt(VERSION).encodeInt64(reqID)
 
@@ -922,10 +937,10 @@ func (c *EClient) ReqMktData(reqID int64, contract *Contract, genericTickList st
 		me.encodeTagValues(mktDataOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqMarketDataProtoBuf(marketDataRequestProto *protobuf.MarketDataRequest) {
+func (c *clientSession) reqMarketDataProtoBuf(marketDataRequestProto *protobuf.MarketDataRequest) {
 
 	reqID := NO_VALID_ID
 	if marketDataRequestProto.ReqId != nil {
@@ -937,7 +952,7 @@ func (c *EClient) reqMarketDataProtoBuf(marketDataRequestProto *protobuf.MarketD
 		return
 	}
 
-	me := NewMsgEncoder(30, c)
+	me := c.newMsgEncoder(30)
 
 	me.encodeMsgID(REQ_MKT_DATA + PROTOBUF_MSG_ID)
 
@@ -949,12 +964,12 @@ func (c *EClient) reqMarketDataProtoBuf(marketDataRequestProto *protobuf.MarketD
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelMktData stops the market data flow for the specified TickerId.
-func (c *EClient) CancelMktData(reqID int64) {
-
+func (client *EClient) CancelMktData(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_MKT_DATA) {
 		c.cancelMarketDataProtoBuf(createCancelMarketDataProto(reqID))
 		return
@@ -967,14 +982,14 @@ func (c *EClient) CancelMktData(reqID int64) {
 
 	const VERSION = 2
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_MKT_DATA).encodeInt(VERSION).encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelMarketDataProtoBuf(cancelMarketDataProto *protobuf.CancelMarketData) {
+func (c *clientSession) cancelMarketDataProtoBuf(cancelMarketDataProto *protobuf.CancelMarketData) {
 
 	reqID := NO_VALID_ID
 	if cancelMarketDataProto.ReqId != nil {
@@ -986,7 +1001,7 @@ func (c *EClient) cancelMarketDataProtoBuf(cancelMarketDataProto *protobuf.Cance
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_MKT_DATA + PROTOBUF_MSG_ID)
 
@@ -998,7 +1013,7 @@ func (c *EClient) cancelMarketDataProtoBuf(cancelMarketDataProto *protobuf.Cance
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqMarketDataType changes the market data type.
@@ -1013,8 +1028,8 @@ func (c *EClient) cancelMarketDataProtoBuf(cancelMarketDataProto *protobuf.Cance
 //	2 -> frozen market data
 //	3 -> delayed market data
 //	4 -> delayed frozen market data
-func (c *EClient) ReqMarketDataType(marketDataType int64) {
-
+func (client *EClient) ReqMarketDataType(marketDataType int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_MARKET_DATA_TYPE) {
 		c.reqMarketDataTypeProtoBuf(createMarketDataTypeRequestProto(marketDataType))
 		return
@@ -1037,21 +1052,21 @@ func (c *EClient) ReqMarketDataType(marketDataType int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_MARKET_DATA_TYPE).encodeInt(VERSION).encodeInt64(marketDataType)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqMarketDataTypeProtoBuf(marketDataTypeRequestProto *protobuf.MarketDataTypeRequest) {
+func (c *clientSession) reqMarketDataTypeProtoBuf(marketDataTypeRequestProto *protobuf.MarketDataTypeRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_MARKET_DATA_TYPE + PROTOBUF_MSG_ID)
 
@@ -1063,12 +1078,12 @@ func (c *EClient) reqMarketDataTypeProtoBuf(marketDataTypeRequestProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqSmartComponents request the smartComponents.
-func (c *EClient) ReqSmartComponents(reqID int64, bboExchange string) {
-
+func (client *EClient) ReqSmartComponents(reqID int64, bboExchange string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_SMART_COMPONENTS) {
 		c.reqSmartComponentsProtoBuf(createSmartComponentsRequestProto(reqID, bboExchange))
 		return
@@ -1084,14 +1099,14 @@ func (c *EClient) ReqSmartComponents(reqID int64, bboExchange string) {
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_SMART_COMPONENTS).encodeInt64(reqID).encodeString(bboExchange)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqSmartComponentsProtoBuf(smartComponentsRequestProto *protobuf.SmartComponentsRequest) {
+func (c *clientSession) reqSmartComponentsProtoBuf(smartComponentsRequestProto *protobuf.SmartComponentsRequest) {
 
 	reqID := NO_VALID_ID
 	if smartComponentsRequestProto.ReqId != nil {
@@ -1103,7 +1118,7 @@ func (c *EClient) reqSmartComponentsProtoBuf(smartComponentsRequestProto *protob
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_SMART_COMPONENTS + PROTOBUF_MSG_ID)
 
@@ -1115,12 +1130,12 @@ func (c *EClient) reqSmartComponentsProtoBuf(smartComponentsRequestProto *protob
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqMarketRule requests the market rule.
-func (c *EClient) ReqMarketRule(marketRuleID int64) {
-
+func (client *EClient) ReqMarketRule(marketRuleID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_MARKET_RULE) {
 		c.reqMarketRuleProtoBuf(createMarketRuleRequestProto(marketRuleID))
 		return
@@ -1136,21 +1151,21 @@ func (c *EClient) ReqMarketRule(marketRuleID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_MARKET_RULE).encodeInt64(marketRuleID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqMarketRuleProtoBuf(marketRuleRequestProto *protobuf.MarketRuleRequest) {
+func (c *clientSession) reqMarketRuleProtoBuf(marketRuleRequestProto *protobuf.MarketRuleRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_MARKET_RULE + PROTOBUF_MSG_ID)
 
@@ -1162,7 +1177,7 @@ func (c *EClient) reqMarketRuleProtoBuf(marketRuleRequestProto *protobuf.MarketR
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqTickByTickData request the tick-by-tick data.
@@ -1170,8 +1185,8 @@ func (c *EClient) reqMarketRuleProtoBuf(marketRuleRequestProto *protobuf.MarketR
 // numberOfTicks is the number of ticks or 0 for unlimited.
 // ignoreSize will ignore bid/ask ticks that only update the size if true.
 // Result will be delivered via wrapper.TickByTickAllLast() wrapper.TickByTickBidAsk() wrapper.TickByTickMidPoint().
-func (c *EClient) ReqTickByTickData(reqID int64, contract *Contract, tickType string, numberOfTicks int64, ignoreSize bool) {
-
+func (client *EClient) ReqTickByTickData(reqID int64, contract *Contract, tickType string, numberOfTicks int64, ignoreSize bool) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_TICK_BY_TICK_DATA) {
 		c.reqTickByTickDataProtoBuf(createTickByTickRequestProto(reqID, contract, tickType, numberOfTicks, ignoreSize))
 		return
@@ -1192,7 +1207,7 @@ func (c *EClient) ReqTickByTickData(reqID int64, contract *Contract, tickType st
 		return
 	}
 
-	me := NewMsgEncoder(17, c)
+	me := c.newMsgEncoder(17)
 
 	me.encodeMsgID(REQ_TICK_BY_TICK_DATA)
 
@@ -1215,10 +1230,10 @@ func (c *EClient) ReqTickByTickData(reqID int64, contract *Contract, tickType st
 		me.encodeInt64(numberOfTicks).encodeBool(ignoreSize)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqTickByTickDataProtoBuf(tickByTickRequestProto *protobuf.TickByTickRequest) {
+func (c *clientSession) reqTickByTickDataProtoBuf(tickByTickRequestProto *protobuf.TickByTickRequest) {
 
 	reqID := NO_VALID_ID
 	if tickByTickRequestProto.ReqId != nil {
@@ -1230,7 +1245,7 @@ func (c *EClient) reqTickByTickDataProtoBuf(tickByTickRequestProto *protobuf.Tic
 		return
 	}
 
-	me := NewMsgEncoder(17, c)
+	me := c.newMsgEncoder(17)
 
 	me.encodeMsgID(REQ_TICK_BY_TICK_DATA + PROTOBUF_MSG_ID)
 
@@ -1242,12 +1257,12 @@ func (c *EClient) reqTickByTickDataProtoBuf(tickByTickRequestProto *protobuf.Tic
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelTickByTickData cancel the tick-by-tick data
-func (c *EClient) CancelTickByTickData(reqID int64) {
-
+func (client *EClient) CancelTickByTickData(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_TICK_BY_TICK_DATA) {
 		c.cancelTickByTickDataProtoBuf(createCancelTickByTickProto(reqID))
 		return
@@ -1263,14 +1278,14 @@ func (c *EClient) CancelTickByTickData(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_TICK_BY_TICK_DATA).encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelTickByTickDataProtoBuf(cancelTickByTickProto *protobuf.CancelTickByTick) {
+func (c *clientSession) cancelTickByTickDataProtoBuf(cancelTickByTickProto *protobuf.CancelTickByTick) {
 
 	reqID := NO_VALID_ID
 	if cancelTickByTickProto.ReqId != nil {
@@ -1282,7 +1297,7 @@ func (c *EClient) cancelTickByTickDataProtoBuf(cancelTickByTickProto *protobuf.C
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_TICK_BY_TICK_DATA + PROTOBUF_MSG_ID)
 
@@ -1294,7 +1309,7 @@ func (c *EClient) cancelTickByTickDataProtoBuf(cancelTickByTickProto *protobuf.C
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -1303,8 +1318,8 @@ func (c *EClient) cancelTickByTickDataProtoBuf(cancelTickByTickProto *protobuf.C
 
 // CalculateImpliedVolatility calculates the implied volatility of the option.
 // Result will be delivered via wrapper.TickOptionComputation().
-func (c *EClient) CalculateImpliedVolatility(reqID int64, contract *Contract, optionPrice float64, underPrice float64, miscOptions []TagValue) {
-
+func (client *EClient) CalculateImpliedVolatility(reqID int64, contract *Contract, optionPrice float64, underPrice float64, miscOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_CALC_IMPLIED_VOLAT) {
 		c.calculateImpliedVolatilityProtoBuf(createCalculateImpliedVolatilityRequestProto(reqID, contract, optionPrice, underPrice, miscOptions))
 		return
@@ -1327,7 +1342,7 @@ func (c *EClient) CalculateImpliedVolatility(reqID int64, contract *Contract, op
 
 	const VERSION = 3
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_CALC_IMPLIED_VOLAT)
 
@@ -1357,10 +1372,10 @@ func (c *EClient) CalculateImpliedVolatility(reqID int64, contract *Contract, op
 		me.encodeTagValues(miscOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) calculateImpliedVolatilityProtoBuf(calculateImpliedVolatilityRequestProto *protobuf.CalculateImpliedVolatilityRequest) {
+func (c *clientSession) calculateImpliedVolatilityProtoBuf(calculateImpliedVolatilityRequestProto *protobuf.CalculateImpliedVolatilityRequest) {
 
 	reqID := NO_VALID_ID
 	if calculateImpliedVolatilityRequestProto.ReqId != nil {
@@ -1372,7 +1387,7 @@ func (c *EClient) calculateImpliedVolatilityProtoBuf(calculateImpliedVolatilityR
 		return
 	}
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_CALC_IMPLIED_VOLAT + PROTOBUF_MSG_ID)
 
@@ -1384,12 +1399,12 @@ func (c *EClient) calculateImpliedVolatilityProtoBuf(calculateImpliedVolatilityR
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelCalculateImpliedVolatility cancels a request to calculate volatility for a supplied option price and underlying price.
-func (c *EClient) CancelCalculateImpliedVolatility(reqID int64) {
-
+func (client *EClient) CancelCalculateImpliedVolatility(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_CALC_IMPLIED_VOLAT) {
 		c.cancelCalculateImpliedVolatilityProtoBuf(createCancelCalculateImpliedVolatilityProto(reqID))
 		return
@@ -1407,17 +1422,17 @@ func (c *EClient) CancelCalculateImpliedVolatility(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_CALC_IMPLIED_VOLAT)
 
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelCalculateImpliedVolatilityProtoBuf(cancelCalculateImpliedVolatilityProto *protobuf.CancelCalculateImpliedVolatility) {
+func (c *clientSession) cancelCalculateImpliedVolatilityProtoBuf(cancelCalculateImpliedVolatilityProto *protobuf.CancelCalculateImpliedVolatility) {
 
 	reqID := NO_VALID_ID
 	if cancelCalculateImpliedVolatilityProto.ReqId != nil {
@@ -1429,7 +1444,7 @@ func (c *EClient) cancelCalculateImpliedVolatilityProtoBuf(cancelCalculateImplie
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_CALC_IMPLIED_VOLAT + PROTOBUF_MSG_ID)
 
@@ -1441,14 +1456,14 @@ func (c *EClient) cancelCalculateImpliedVolatilityProtoBuf(cancelCalculateImplie
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CalculateOptionPrice calculate the price of the option
 // Call this function to calculate price for a supplied option volatility and underlying price.
 // Result will be delivered via wrapper.TickOptionComputation().
-func (c *EClient) CalculateOptionPrice(reqID int64, contract *Contract, volatility float64, underPrice float64, miscOptions []TagValue) {
-
+func (client *EClient) CalculateOptionPrice(reqID int64, contract *Contract, volatility float64, underPrice float64, miscOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_CALC_OPTION_PRICE) {
 		c.calculateOptionPriceProtoBuf(createCalculateOptionPriceRequestProto(reqID, contract, volatility, underPrice, miscOptions))
 		return
@@ -1471,7 +1486,7 @@ func (c *EClient) CalculateOptionPrice(reqID int64, contract *Contract, volatili
 
 	const VERSION = 2
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_CALC_OPTION_PRICE)
 
@@ -1501,10 +1516,10 @@ func (c *EClient) CalculateOptionPrice(reqID int64, contract *Contract, volatili
 		me.encodeTagValues(miscOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) calculateOptionPriceProtoBuf(calculateOptionPriceRequestProto *protobuf.CalculateOptionPriceRequest) {
+func (c *clientSession) calculateOptionPriceProtoBuf(calculateOptionPriceRequestProto *protobuf.CalculateOptionPriceRequest) {
 
 	reqID := NO_VALID_ID
 	if calculateOptionPriceRequestProto.ReqId != nil {
@@ -1516,7 +1531,7 @@ func (c *EClient) calculateOptionPriceProtoBuf(calculateOptionPriceRequestProto 
 		return
 	}
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_CALC_OPTION_PRICE + PROTOBUF_MSG_ID)
 
@@ -1528,12 +1543,12 @@ func (c *EClient) calculateOptionPriceProtoBuf(calculateOptionPriceRequestProto 
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelCalculateOptionPrice cancels the calculation of option price.
-func (c *EClient) CancelCalculateOptionPrice(reqID int64) {
-
+func (client *EClient) CancelCalculateOptionPrice(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_CALC_OPTION_PRICE) {
 		c.cancelCalculateOptionPriceProtoBuf(createCancelCalculateOptionPriceProto(reqID))
 		return
@@ -1551,17 +1566,17 @@ func (c *EClient) CancelCalculateOptionPrice(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_CALC_OPTION_PRICE)
 
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelCalculateOptionPriceProtoBuf(cancelCalculateOptionPriceProto *protobuf.CancelCalculateOptionPrice) {
+func (c *clientSession) cancelCalculateOptionPriceProtoBuf(cancelCalculateOptionPriceProto *protobuf.CancelCalculateOptionPrice) {
 
 	reqID := NO_VALID_ID
 	if cancelCalculateOptionPriceProto.ReqId != nil {
@@ -1573,7 +1588,7 @@ func (c *EClient) cancelCalculateOptionPriceProtoBuf(cancelCalculateOptionPriceP
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_CALC_OPTION_PRICE + PROTOBUF_MSG_ID)
 
@@ -1585,7 +1600,7 @@ func (c *EClient) cancelCalculateOptionPriceProtoBuf(cancelCalculateOptionPriceP
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ExerciseOptions exercises the option defined by the contract.
@@ -1604,8 +1619,8 @@ func (c *EClient) cancelCalculateOptionPriceProtoBuf(cancelCalculateOptionPriceP
 // manualOrderTime isthe manual order time.
 // customerAccount is the customer account.
 // professionalCustomer:bool - professional customer.
-func (c *EClient) ExerciseOptions(reqID int64, contract *Contract, exerciseAction int, exerciseQuantity int, account string, override int, manualOrderTime string, customerAccount string, professionalCustomer bool) {
-
+func (client *EClient) ExerciseOptions(reqID int64, contract *Contract, exerciseAction int, exerciseQuantity int, account string, override int, manualOrderTime string, customerAccount string, professionalCustomer bool) {
+	c := client.ready.Load()
 	if c.useProtoBuf(EXERCISE_OPTIONS) {
 		c.exerciseOptionsProtoBuf(createExerciseOptionsRequestProto(reqID, contract, int64(exerciseAction), int64(exerciseQuantity), account, override != 0, manualOrderTime, customerAccount, professionalCustomer))
 		return
@@ -1638,7 +1653,7 @@ func (c *EClient) ExerciseOptions(reqID int64, contract *Contract, exerciseActio
 
 	const VERSION = 2
 
-	me := NewMsgEncoder(17, c)
+	me := c.newMsgEncoder(17)
 
 	me.encodeMsgID(EXERCISE_OPTIONS)
 
@@ -1681,10 +1696,10 @@ func (c *EClient) ExerciseOptions(reqID int64, contract *Contract, exerciseActio
 		me.encodeBool(professionalCustomer)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) exerciseOptionsProtoBuf(exerciseOptionsRequestProto *protobuf.ExerciseOptionsRequest) {
+func (c *clientSession) exerciseOptionsProtoBuf(exerciseOptionsRequestProto *protobuf.ExerciseOptionsRequest) {
 
 	orderID := NO_VALID_ID
 	if exerciseOptionsRequestProto.OrderId != nil {
@@ -1696,7 +1711,7 @@ func (c *EClient) exerciseOptionsProtoBuf(exerciseOptionsRequestProto *protobuf.
 		return
 	}
 
-	me := NewMsgEncoder(17, c)
+	me := c.newMsgEncoder(17)
 
 	me.encodeMsgID(EXERCISE_OPTIONS + PROTOBUF_MSG_ID)
 
@@ -1708,7 +1723,7 @@ func (c *EClient) exerciseOptionsProtoBuf(exerciseOptionsRequestProto *protobuf.
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -1721,8 +1736,8 @@ func (c *EClient) exerciseOptionsProtoBuf(exerciseOptionsRequestProto *protobuf.
 // This tag is also used when canceling the order.
 // contract contains a description of the contract which is being traded.
 // order contains the details of the traded order.
-func (c *EClient) PlaceOrder(orderID int64, contract *Contract, order *Order) {
-
+func (client *EClient) PlaceOrder(orderID int64, contract *Contract, order *Order) {
+	c := client.ready.Load()
 	if c.useProtoBuf(PLACE_ORDER) {
 		placeOrderRequestProto, err := createPlaceOrderRequestProto(orderID, contract, order)
 		if err != nil {
@@ -1970,7 +1985,7 @@ func (c *EClient) PlaceOrder(orderID int64, contract *Contract, order *Order) {
 	}
 
 	// send place order msg
-	me := NewMsgEncoder(150, c)
+	me := c.newMsgEncoder(150)
 
 	me.encodeMsgID(PLACE_ORDER)
 
@@ -2406,10 +2421,10 @@ func (c *EClient) PlaceOrder(orderID int64, contract *Contract, order *Order) {
 		me.encodeBool(order.ImbalanceOnly)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) placeOrderProtoBuf(placeOrderRequestProto *protobuf.PlaceOrderRequest) {
+func (c *clientSession) placeOrderProtoBuf(placeOrderRequestProto *protobuf.PlaceOrderRequest) {
 
 	orderID := NO_VALID_ID
 	if placeOrderRequestProto.OrderId != nil {
@@ -2439,7 +2454,7 @@ func (c *EClient) placeOrderProtoBuf(placeOrderRequestProto *protobuf.PlaceOrder
 		}
 	}
 
-	me := NewMsgEncoder(160, c)
+	me := c.newMsgEncoder(160)
 
 	me.encodeMsgID(PLACE_ORDER + PROTOBUF_MSG_ID)
 
@@ -2450,10 +2465,10 @@ func (c *EClient) placeOrderProtoBuf(placeOrderRequestProto *protobuf.PlaceOrder
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) validateOrderParameters(order *protobuf.Order) string {
+func (c *clientSession) validateOrderParameters(order *protobuf.Order) string {
 	if c.serverVersion < MIN_SERVER_VER_ADDITIONAL_ORDER_PARAMS_1 {
 		if order.Deactivate != nil {
 			return "deactivate"
@@ -2500,7 +2515,7 @@ func (c *EClient) validateOrderParameters(order *protobuf.Order) string {
 	return ""
 }
 
-func (c *EClient) validateAttachedOrdersParameters(attachedOrders *protobuf.AttachedOrders) string {
+func (c *clientSession) validateAttachedOrdersParameters(attachedOrders *protobuf.AttachedOrders) string {
 	if c.serverVersion < MIN_SERVER_VER_ATTACHED_ORDERS {
 		if attachedOrders.SlOrderId != nil {
 			return "slOrderId"
@@ -2520,8 +2535,8 @@ func (c *EClient) validateAttachedOrdersParameters(attachedOrders *protobuf.Atta
 
 // CancelOrder cancel an order by orderId.
 // It can only be used to cancel an order that was placed originally by a client with the same client ID
-func (c *EClient) CancelOrder(orderID int64, orderCancel OrderCancel) {
-
+func (client *EClient) CancelOrder(orderID int64, orderCancel OrderCancel) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_ORDER) {
 		c.cancelOrderProtoBuf(createCancelOrderRequestProto(orderID, &orderCancel))
 		return
@@ -2543,7 +2558,7 @@ func (c *EClient) CancelOrder(orderID int64, orderCancel OrderCancel) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(9, c)
+	me := c.newMsgEncoder(9)
 
 	me.encodeMsgID(CANCEL_ORDER)
 
@@ -2568,10 +2583,10 @@ func (c *EClient) CancelOrder(orderID int64, orderCancel OrderCancel) {
 		me.encodeInt64(orderCancel.ManualOrderIndicator)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelOrderProtoBuf(cancelOrderRequestProto *protobuf.CancelOrderRequest) {
+func (c *clientSession) cancelOrderProtoBuf(cancelOrderRequestProto *protobuf.CancelOrderRequest) {
 
 	orderID := NO_VALID_ID
 	if cancelOrderRequestProto.OrderId != nil {
@@ -2583,7 +2598,7 @@ func (c *EClient) cancelOrderProtoBuf(cancelOrderRequestProto *protobuf.CancelOr
 		return
 	}
 
-	me := NewMsgEncoder(9, c)
+	me := c.newMsgEncoder(9)
 
 	me.encodeMsgID(CANCEL_ORDER + PROTOBUF_MSG_ID)
 
@@ -2595,7 +2610,7 @@ func (c *EClient) cancelOrderProtoBuf(cancelOrderRequestProto *protobuf.CancelOr
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelOrderAsync cancel an order by orderId.
@@ -2604,8 +2619,8 @@ func (c *EClient) cancelOrderProtoBuf(cancelOrderRequestProto *protobuf.CancelOr
 // The client with a clientId of 0 will also receive the TWS-owned open orders.
 // These orders will be associated with the client and a new orderId will be generated.
 // This association will persist over multiple API and TWS sessions.
-func (c *EClient) ReqOpenOrders() {
-
+func (client *EClient) ReqOpenOrders() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_OPEN_ORDERS) {
 		c.reqOpenOrdersProtoBuf(createOpenOrdersRequestProto())
 		return
@@ -2618,22 +2633,22 @@ func (c *EClient) ReqOpenOrders() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_OPEN_ORDERS)
 	me.encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqOpenOrdersProtoBuf(openOrdersRequestProto *protobuf.OpenOrdersRequest) {
+func (c *clientSession) reqOpenOrdersProtoBuf(openOrdersRequestProto *protobuf.OpenOrdersRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_OPEN_ORDERS + PROTOBUF_MSG_ID)
 
@@ -2645,7 +2660,7 @@ func (c *EClient) reqOpenOrdersProtoBuf(openOrdersRequestProto *protobuf.OpenOrd
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqAutoOpenOrders requests that newly created TWS orders be implicitly associated with the client.
@@ -2653,8 +2668,8 @@ func (c *EClient) reqOpenOrdersProtoBuf(openOrdersRequestProto *protobuf.OpenOrd
 // This request can only be made from a client with clientId of 0.
 // if autoBind is set to TRUE, newly created TWS orders will be implicitly associated with the client.
 // If set to FALSE, no association will be made.
-func (c *EClient) ReqAutoOpenOrders(autoBind bool) {
-
+func (client *EClient) ReqAutoOpenOrders(autoBind bool) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_AUTO_OPEN_ORDERS) {
 		c.reqAutoOpenOrdersProtoBuf(createAutoOpenOrdersRequestProto(autoBind))
 		return
@@ -2667,23 +2682,23 @@ func (c *EClient) ReqAutoOpenOrders(autoBind bool) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_AUTO_OPEN_ORDERS)
 	me.encodeInt(VERSION)
 	me.encodeBool(autoBind)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqAutoOpenOrdersProtoBuf(autoOpenOrdersRequestProto *protobuf.AutoOpenOrdersRequest) {
+func (c *clientSession) reqAutoOpenOrdersProtoBuf(autoOpenOrdersRequestProto *protobuf.AutoOpenOrdersRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_AUTO_OPEN_ORDERS + PROTOBUF_MSG_ID)
 
@@ -2695,14 +2710,14 @@ func (c *EClient) reqAutoOpenOrdersProtoBuf(autoOpenOrdersRequestProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqAllOpenOrders request the open orders placed from all clients and also from TWS.
 // Each open order will be fed back through the openOrder() and orderStatus() functions on the EWrapper.
 // No association is made between the returned orders and the requesting client.
-func (c *EClient) ReqAllOpenOrders() {
-
+func (client *EClient) ReqAllOpenOrders() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_ALL_OPEN_ORDERS) {
 		c.reqAllOpenOrdersProtoBuf(createAllOpenOrdersRequestProto())
 		return
@@ -2715,22 +2730,22 @@ func (c *EClient) ReqAllOpenOrders() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_ALL_OPEN_ORDERS)
 	me.encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqAllOpenOrdersProtoBuf(allOpenOrdersRequestProto *protobuf.AllOpenOrdersRequest) {
+func (c *clientSession) reqAllOpenOrdersProtoBuf(allOpenOrdersRequestProto *protobuf.AllOpenOrdersRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_ALL_OPEN_ORDERS + PROTOBUF_MSG_ID)
 
@@ -2742,12 +2757,12 @@ func (c *EClient) reqAllOpenOrdersProtoBuf(allOpenOrdersRequestProto *protobuf.A
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqGlobalCancel cancels all open orders globally. It cancels both API and TWS open orders.
-func (c *EClient) ReqGlobalCancel(orderCancel OrderCancel) {
-
+func (client *EClient) ReqGlobalCancel(orderCancel OrderCancel) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_GLOBAL_CANCEL) {
 		c.reqGlobalCancelProtoBuf(createGlobalCancelRequestProto(&orderCancel))
 		return
@@ -2764,7 +2779,7 @@ func (c *EClient) ReqGlobalCancel(orderCancel OrderCancel) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(REQ_GLOBAL_CANCEL)
 
@@ -2777,17 +2792,17 @@ func (c *EClient) ReqGlobalCancel(orderCancel OrderCancel) {
 		me.encodeInt64(orderCancel.ManualOrderIndicator)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqGlobalCancelProtoBuf(globalCancelRequestProto *protobuf.GlobalCancelRequest) {
+func (c *clientSession) reqGlobalCancelProtoBuf(globalCancelRequestProto *protobuf.GlobalCancelRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(REQ_GLOBAL_CANCEL + PROTOBUF_MSG_ID)
 
@@ -2799,15 +2814,15 @@ func (c *EClient) reqGlobalCancelProtoBuf(globalCancelRequestProto *protobuf.Glo
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqIDs request from TWS the next valid ID that can be used when placing an order.
 // After calling this function, the nextValidId() event will be triggered, and the id returned is that next valid ID.
 // That ID will reflect any autobinding that has occurred (which generates new IDs and increments the next valid ID therein).
 // numIds is depreceted
-func (c *EClient) ReqIDs(numIds int64) {
-
+func (client *EClient) ReqIDs(numIds int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_IDS) {
 		c.reqIdsProtoBuf(createIdsRequestProto(numIds))
 		return
@@ -2820,23 +2835,23 @@ func (c *EClient) ReqIDs(numIds int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_IDS)
 	me.encodeInt(VERSION)
 	me.encodeInt64(numIds)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqIdsProtoBuf(idsRequestProto *protobuf.IdsRequest) {
+func (c *clientSession) reqIdsProtoBuf(idsRequestProto *protobuf.IdsRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_IDS + PROTOBUF_MSG_ID)
 
@@ -2848,7 +2863,7 @@ func (c *EClient) reqIdsProtoBuf(idsRequestProto *protobuf.IdsRequest) {
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -2857,8 +2872,8 @@ func (c *EClient) reqIdsProtoBuf(idsRequestProto *protobuf.IdsRequest) {
 
 // ReqAccountUpdates will start getting account values, portfolio, and last update time information.
 // it is returned via EWrapper.updateAccountValue(), EWrapperi.updatePortfolio() and Wrapper.updateAccountTime().
-func (c *EClient) ReqAccountUpdates(subscribe bool, accountName string) {
-
+func (client *EClient) ReqAccountUpdates(subscribe bool, accountName string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_ACCT_DATA) {
 		c.reqAccountUpdatesProtoBuf(createAccountDataRequestProto(subscribe, accountName))
 		return
@@ -2871,7 +2886,7 @@ func (c *EClient) ReqAccountUpdates(subscribe bool, accountName string) {
 
 	const VERSION = 2
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(REQ_ACCT_DATA)
 	me.encodeInt(VERSION)
@@ -2880,17 +2895,17 @@ func (c *EClient) ReqAccountUpdates(subscribe bool, accountName string) {
 	// Send the account code. This will only be used for FA clients
 	me.encodeString(accountName) // srv v9 and above
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqAccountUpdatesProtoBuf(accountDataRequestProto *protobuf.AccountDataRequest) {
+func (c *clientSession) reqAccountUpdatesProtoBuf(accountDataRequestProto *protobuf.AccountDataRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(REQ_ACCT_DATA + PROTOBUF_MSG_ID)
 
@@ -2901,7 +2916,7 @@ func (c *EClient) reqAccountUpdatesProtoBuf(accountDataRequestProto *protobuf.Ac
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqAccountSummary request and keep up to date the data that appears.
@@ -2946,8 +2961,8 @@ func (c *EClient) reqAccountUpdatesProtoBuf(accountDataRequestProto *protobuf.Ac
 //	$LEDGER - Single flag to relay all cash balance tags*, only in base	currency.
 //	$LEDGER:CURRENCY - Single flag to relay all cash balance tags*, only in	the specified currency.
 //	$LEDGER:ALL - Single flag to relay all cash balance tags* in all currencies.
-func (c *EClient) ReqAccountSummary(reqID int64, groupName string, tags string) {
-
+func (client *EClient) ReqAccountSummary(reqID int64, groupName string, tags string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_ACCOUNT_SUMMARY) {
 		c.reqAccountSummaryProtoBuf(createAccountSummaryRequestProto(reqID, groupName, tags))
 		return
@@ -2960,7 +2975,7 @@ func (c *EClient) ReqAccountSummary(reqID int64, groupName string, tags string) 
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_ACCOUNT_SUMMARY)
 	me.encodeInt(VERSION)
@@ -2968,10 +2983,10 @@ func (c *EClient) ReqAccountSummary(reqID int64, groupName string, tags string) 
 	me.encodeString(groupName)
 	me.encodeString(tags)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqAccountSummaryProtoBuf(accountSummaryRequestProto *protobuf.AccountSummaryRequest) {
+func (c *clientSession) reqAccountSummaryProtoBuf(accountSummaryRequestProto *protobuf.AccountSummaryRequest) {
 
 	reqID := NO_VALID_ID
 	if accountSummaryRequestProto.ReqId != nil {
@@ -2983,7 +2998,7 @@ func (c *EClient) reqAccountSummaryProtoBuf(accountSummaryRequestProto *protobuf
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_ACCOUNT_SUMMARY + PROTOBUF_MSG_ID)
 
@@ -2995,13 +3010,13 @@ func (c *EClient) reqAccountSummaryProtoBuf(accountSummaryRequestProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelAccountSummary cancels the request for Account Window Summary tab data.
 // reqId is the ID of the data request being canceled.
-func (c *EClient) CancelAccountSummary(reqID int64) {
-
+func (client *EClient) CancelAccountSummary(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_ACCOUNT_SUMMARY) {
 		c.cancelAccountSummaryProtoBuf(createCancelAccountSummaryRequestProto(reqID))
 		return
@@ -3014,16 +3029,16 @@ func (c *EClient) CancelAccountSummary(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_ACCOUNT_SUMMARY)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelAccountSummaryProtoBuf(cancelAccountSummaryRequestProto *protobuf.CancelAccountSummary) {
+func (c *clientSession) cancelAccountSummaryProtoBuf(cancelAccountSummaryRequestProto *protobuf.CancelAccountSummary) {
 
 	reqID := NO_VALID_ID
 	if cancelAccountSummaryRequestProto.ReqId != nil {
@@ -3035,7 +3050,7 @@ func (c *EClient) cancelAccountSummaryProtoBuf(cancelAccountSummaryRequestProto 
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_ACCOUNT_SUMMARY + PROTOBUF_MSG_ID)
 
@@ -3047,12 +3062,12 @@ func (c *EClient) cancelAccountSummaryProtoBuf(cancelAccountSummaryRequestProto 
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqPositions requests real-time position data for all accounts.
-func (c *EClient) ReqPositions() {
-
+func (client *EClient) ReqPositions() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_POSITIONS) {
 		c.reqPositionsProtoBuf(createPositionsRequestProto())
 		return
@@ -3070,22 +3085,22 @@ func (c *EClient) ReqPositions() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_POSITIONS)
 	me.encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqPositionsProtoBuf(positionsRequestProto *protobuf.PositionsRequest) {
+func (c *clientSession) reqPositionsProtoBuf(positionsRequestProto *protobuf.PositionsRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_POSITIONS + PROTOBUF_MSG_ID)
 
@@ -3097,13 +3112,13 @@ func (c *EClient) reqPositionsProtoBuf(positionsRequestProto *protobuf.Positions
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 
 }
 
 // CancelPositions cancels real-time position updates.
-func (c *EClient) CancelPositions() {
-
+func (client *EClient) CancelPositions() {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_POSITIONS) {
 		c.cancelPositionsProtoBuf(createCancelPositionsRequestProto())
 		return
@@ -3121,21 +3136,21 @@ func (c *EClient) CancelPositions() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_POSITIONS)
 	me.encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelPositionsProtoBuf(cancelPositionsRequestProto *protobuf.CancelPositions) {
+func (c *clientSession) cancelPositionsProtoBuf(cancelPositionsRequestProto *protobuf.CancelPositions) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_POSITIONS + PROTOBUF_MSG_ID)
 
@@ -3147,13 +3162,13 @@ func (c *EClient) cancelPositionsProtoBuf(cancelPositionsRequestProto *protobuf.
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqPositionsMulti requests the positions for account and/or model.
 // Results are delivered via EWrapper.positionMulti() and EWrapper.positionMultiEnd().
-func (c *EClient) ReqPositionsMulti(reqID int64, account string, modelCode string) {
-
+func (client *EClient) ReqPositionsMulti(reqID int64, account string, modelCode string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_POSITIONS_MULTI) {
 		c.reqPositionsMultiProtoBuf(createPositionsMultiRequestProto(reqID, account, modelCode))
 		return
@@ -3171,7 +3186,7 @@ func (c *EClient) ReqPositionsMulti(reqID int64, account string, modelCode strin
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_POSITIONS_MULTI)
 	me.encodeInt(VERSION)
@@ -3179,10 +3194,10 @@ func (c *EClient) ReqPositionsMulti(reqID int64, account string, modelCode strin
 	me.encodeString(account)
 	me.encodeString(modelCode)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqPositionsMultiProtoBuf(positionsMultiRequestProto *protobuf.PositionsMultiRequest) {
+func (c *clientSession) reqPositionsMultiProtoBuf(positionsMultiRequestProto *protobuf.PositionsMultiRequest) {
 
 	reqID := NO_VALID_ID
 	if positionsMultiRequestProto.ReqId != nil {
@@ -3194,7 +3209,7 @@ func (c *EClient) reqPositionsMultiProtoBuf(positionsMultiRequestProto *protobuf
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_POSITIONS_MULTI + PROTOBUF_MSG_ID)
 
@@ -3206,12 +3221,12 @@ func (c *EClient) reqPositionsMultiProtoBuf(positionsMultiRequestProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelPositionsMulti cancels the positions update of assigned account.
-func (c *EClient) CancelPositionsMulti(reqID int64) {
-
+func (client *EClient) CancelPositionsMulti(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_POSITIONS_MULTI) {
 		c.cancelPositionsMultiProtoBuf(createCancelPositionsMultiRequestProto(reqID))
 		return
@@ -3229,16 +3244,16 @@ func (c *EClient) CancelPositionsMulti(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_POSITIONS_MULTI)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelPositionsMultiProtoBuf(cancelPositionsMultiRequestProto *protobuf.CancelPositionsMulti) {
+func (c *clientSession) cancelPositionsMultiProtoBuf(cancelPositionsMultiRequestProto *protobuf.CancelPositionsMulti) {
 
 	reqID := NO_VALID_ID
 	if cancelPositionsMultiRequestProto.ReqId != nil {
@@ -3250,7 +3265,7 @@ func (c *EClient) cancelPositionsMultiProtoBuf(cancelPositionsMultiRequestProto 
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_POSITIONS_MULTI + PROTOBUF_MSG_ID)
 
@@ -3262,12 +3277,12 @@ func (c *EClient) cancelPositionsMultiProtoBuf(cancelPositionsMultiRequestProto 
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqAccountUpdatesMulti requests account updates for account and/or model.
-func (c *EClient) ReqAccountUpdatesMulti(reqID int64, account string, modelCode string, ledgerAndNLV bool) {
-
+func (client *EClient) ReqAccountUpdatesMulti(reqID int64, account string, modelCode string, ledgerAndNLV bool) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_ACCOUNT_UPDATES_MULTI) {
 		c.reqAccountUpdatesMultiProtoBuf(createAccountUpdatesMultiRequestProto(reqID, account, modelCode, ledgerAndNLV))
 		return
@@ -3285,7 +3300,7 @@ func (c *EClient) ReqAccountUpdatesMulti(reqID int64, account string, modelCode 
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(6, c)
+	me := c.newMsgEncoder(6)
 
 	me.encodeMsgID(REQ_ACCOUNT_UPDATES_MULTI)
 	me.encodeInt(VERSION)
@@ -3294,10 +3309,10 @@ func (c *EClient) ReqAccountUpdatesMulti(reqID int64, account string, modelCode 
 	me.encodeString(modelCode)
 	me.encodeBool(ledgerAndNLV)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqAccountUpdatesMultiProtoBuf(accountUpdatesMultiRequestProto *protobuf.AccountUpdatesMultiRequest) {
+func (c *clientSession) reqAccountUpdatesMultiProtoBuf(accountUpdatesMultiRequestProto *protobuf.AccountUpdatesMultiRequest) {
 
 	reqID := NO_VALID_ID
 	if accountUpdatesMultiRequestProto.ReqId != nil {
@@ -3309,7 +3324,7 @@ func (c *EClient) reqAccountUpdatesMultiProtoBuf(accountUpdatesMultiRequestProto
 		return
 	}
 
-	me := NewMsgEncoder(6, c)
+	me := c.newMsgEncoder(6)
 
 	me.encodeMsgID(REQ_ACCOUNT_UPDATES_MULTI + PROTOBUF_MSG_ID)
 
@@ -3321,12 +3336,12 @@ func (c *EClient) reqAccountUpdatesMultiProtoBuf(accountUpdatesMultiRequestProto
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelAccountUpdatesMulti cancels account update for reqID.
-func (c *EClient) CancelAccountUpdatesMulti(reqID int64) {
-
+func (client *EClient) CancelAccountUpdatesMulti(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_ACCOUNT_UPDATES_MULTI) {
 		c.cancelAccountUpdatesMultiProtoBuf(createCancelAccountUpdatesMultiRequestProto(reqID))
 		return
@@ -3344,16 +3359,16 @@ func (c *EClient) CancelAccountUpdatesMulti(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_ACCOUNT_UPDATES_MULTI)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelAccountUpdatesMultiProtoBuf(cancelAccountUpdatesMultiRequestProto *protobuf.CancelAccountUpdatesMulti) {
+func (c *clientSession) cancelAccountUpdatesMultiProtoBuf(cancelAccountUpdatesMultiRequestProto *protobuf.CancelAccountUpdatesMulti) {
 
 	reqID := NO_VALID_ID
 	if cancelAccountUpdatesMultiRequestProto.ReqId != nil {
@@ -3365,7 +3380,7 @@ func (c *EClient) cancelAccountUpdatesMultiProtoBuf(cancelAccountUpdatesMultiReq
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_ACCOUNT_UPDATES_MULTI + PROTOBUF_MSG_ID)
 
@@ -3377,7 +3392,7 @@ func (c *EClient) cancelAccountUpdatesMultiProtoBuf(cancelAccountUpdatesMultiReq
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -3385,8 +3400,8 @@ func (c *EClient) cancelAccountUpdatesMultiProtoBuf(cancelAccountUpdatesMultiReq
 // 	##########################################################################
 
 // ReqPnL requests and subscribe the PnL of assigned account.
-func (c *EClient) ReqPnL(reqID int64, account string, modelCode string) {
-
+func (client *EClient) ReqPnL(reqID int64, account string, modelCode string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_PNL) {
 		c.reqPnLProtoBuf(createPnLRequestProto(reqID, account, modelCode))
 		return
@@ -3402,17 +3417,17 @@ func (c *EClient) ReqPnL(reqID int64, account string, modelCode string) {
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(REQ_PNL)
 	me.encodeInt64(reqID)
 	me.encodeString(account)
 	me.encodeString(modelCode)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqPnLProtoBuf(pnlRequestProto *protobuf.PnLRequest) {
+func (c *clientSession) reqPnLProtoBuf(pnlRequestProto *protobuf.PnLRequest) {
 
 	reqID := NO_VALID_ID
 	if pnlRequestProto.ReqId != nil {
@@ -3424,7 +3439,7 @@ func (c *EClient) reqPnLProtoBuf(pnlRequestProto *protobuf.PnLRequest) {
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(REQ_PNL + PROTOBUF_MSG_ID)
 
@@ -3436,12 +3451,12 @@ func (c *EClient) reqPnLProtoBuf(pnlRequestProto *protobuf.PnLRequest) {
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelPnL cancels the PnL update of assigned account.
-func (c *EClient) CancelPnL(reqID int64) {
-
+func (client *EClient) CancelPnL(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_PNL) {
 		c.cancelPnLProtoBuf(createCancelPnLProto(reqID))
 		return
@@ -3457,15 +3472,15 @@ func (c *EClient) CancelPnL(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_PNL)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelPnLProtoBuf(cancelPnLProto *protobuf.CancelPnL) {
+func (c *clientSession) cancelPnLProtoBuf(cancelPnLProto *protobuf.CancelPnL) {
 
 	reqID := NO_VALID_ID
 	if cancelPnLProto.ReqId != nil {
@@ -3477,7 +3492,7 @@ func (c *EClient) cancelPnLProtoBuf(cancelPnLProto *protobuf.CancelPnL) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_PNL + PROTOBUF_MSG_ID)
 
@@ -3489,12 +3504,12 @@ func (c *EClient) cancelPnLProtoBuf(cancelPnLProto *protobuf.CancelPnL) {
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqPnLSingle request and subscribe the single contract PnL of assigned account.
-func (c *EClient) ReqPnLSingle(reqID int64, account string, modelCode string, contractID int64) {
-
+func (client *EClient) ReqPnLSingle(reqID int64, account string, modelCode string, contractID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_PNL_SINGLE) {
 		c.reqPnLSingleProtoBuf(createPnLSingleRequestProto(reqID, account, modelCode, contractID))
 		return
@@ -3510,7 +3525,7 @@ func (c *EClient) ReqPnLSingle(reqID int64, account string, modelCode string, co
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_PNL_SINGLE)
 	me.encodeInt64(reqID)
@@ -3518,10 +3533,10 @@ func (c *EClient) ReqPnLSingle(reqID int64, account string, modelCode string, co
 	me.encodeString(modelCode)
 	me.encodeInt64(contractID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqPnLSingleProtoBuf(pnlSingleRequestProto *protobuf.PnLSingleRequest) {
+func (c *clientSession) reqPnLSingleProtoBuf(pnlSingleRequestProto *protobuf.PnLSingleRequest) {
 
 	reqID := NO_VALID_ID
 	if pnlSingleRequestProto.ReqId != nil {
@@ -3533,7 +3548,7 @@ func (c *EClient) reqPnLSingleProtoBuf(pnlSingleRequestProto *protobuf.PnLSingle
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_PNL_SINGLE + PROTOBUF_MSG_ID)
 
@@ -3545,12 +3560,12 @@ func (c *EClient) reqPnLSingleProtoBuf(pnlSingleRequestProto *protobuf.PnLSingle
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelPnLSingle cancel the single contract PnL update of assigned account.
-func (c *EClient) CancelPnLSingle(reqID int64) {
-
+func (client *EClient) CancelPnLSingle(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_PNL_SINGLE) {
 		c.cancelPnLSingleProtoBuf(createCancelPnLSingleProto(reqID))
 		return
@@ -3566,15 +3581,15 @@ func (c *EClient) CancelPnLSingle(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_PNL_SINGLE)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelPnLSingleProtoBuf(cancelPnLSingleProto *protobuf.CancelPnLSingle) {
+func (c *clientSession) cancelPnLSingleProtoBuf(cancelPnLSingleProto *protobuf.CancelPnLSingle) {
 
 	reqID := NO_VALID_ID
 	if cancelPnLSingleProto.ReqId != nil {
@@ -3586,7 +3601,7 @@ func (c *EClient) cancelPnLSingleProtoBuf(cancelPnLSingleProto *protobuf.CancelP
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_PNL_SINGLE + PROTOBUF_MSG_ID)
 
@@ -3598,7 +3613,7 @@ func (c *EClient) cancelPnLSingleProtoBuf(cancelPnLSingleProto *protobuf.CancelP
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -3610,8 +3625,8 @@ func (c *EClient) cancelPnLSingleProtoBuf(cancelPnLSingleProto *protobuf.CancelP
 // reqId is the ID of the data request. Ensures that responses are matched to requests if several requests are in process.
 // execFilter contains attributes that describe the filter criteria used to determine which execution reports are returned.
 // NOTE: Time format must be 'yyyymmdd-hh:mm:ss' Eg: '20030702-14:55'
-func (c *EClient) ReqExecutions(reqID int64, execFilter *ExecutionFilter) {
-
+func (client *EClient) ReqExecutions(reqID int64, execFilter *ExecutionFilter) {
+	c := client.ready.Load()
 	if execFilter == nil {
 		execFilter = NewExecutionFilter()
 	}
@@ -3633,7 +3648,7 @@ func (c *EClient) ReqExecutions(reqID int64, execFilter *ExecutionFilter) {
 
 	const VERSION = 3
 
-	me := NewMsgEncoder(14, c)
+	me := c.newMsgEncoder(14)
 
 	me.encodeMsgID(REQ_EXECUTIONS)
 	me.encodeInt(VERSION)
@@ -3659,10 +3674,10 @@ func (c *EClient) ReqExecutions(reqID int64, execFilter *ExecutionFilter) {
 		}
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqExecutionProtobuf(executionRequestProto *protobuf.ExecutionRequest) {
+func (c *clientSession) reqExecutionProtobuf(executionRequestProto *protobuf.ExecutionRequest) {
 
 	reqID := NO_VALID_ID
 	if executionRequestProto.ReqId != nil {
@@ -3674,7 +3689,7 @@ func (c *EClient) reqExecutionProtobuf(executionRequestProto *protobuf.Execution
 		return
 	}
 
-	me := NewMsgEncoder(14, c)
+	me := c.newMsgEncoder(14)
 
 	me.encodeMsgID(REQ_EXECUTIONS + PROTOBUF_MSG_ID)
 
@@ -3685,7 +3700,7 @@ func (c *EClient) reqExecutionProtobuf(executionRequestProto *protobuf.Execution
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -3694,8 +3709,8 @@ func (c *EClient) reqExecutionProtobuf(executionRequestProto *protobuf.Execution
 
 // ReqContractDetails downloads all details for a particular underlying.
 // The contract details will be received via the contractDetails() function on the EWrapper.
-func (c *EClient) ReqContractDetails(reqID int64, contract *Contract) {
-
+func (client *EClient) ReqContractDetails(reqID int64, contract *Contract) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_CONTRACT_DATA) {
 		c.reqContractDataProtoBuf(createContractDataRequestProto(reqID, contract))
 		return
@@ -3728,7 +3743,7 @@ func (c *EClient) ReqContractDetails(reqID int64, contract *Contract) {
 
 	const VERSION = 8
 
-	me := NewMsgEncoder(21, c)
+	me := c.newMsgEncoder(21)
 
 	me.encodeMsgID(REQ_CONTRACT_DATA)
 	me.encodeInt(VERSION)
@@ -3774,10 +3789,10 @@ func (c *EClient) ReqContractDetails(reqID int64, contract *Contract) {
 		me.encodeString(contract.IssuerID)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqContractDataProtoBuf(contractDataRequestProto *protobuf.ContractDataRequest) {
+func (c *clientSession) reqContractDataProtoBuf(contractDataRequestProto *protobuf.ContractDataRequest) {
 
 	reqID := NO_VALID_ID
 	if contractDataRequestProto.ReqId != nil {
@@ -3789,7 +3804,7 @@ func (c *EClient) reqContractDataProtoBuf(contractDataRequestProto *protobuf.Con
 		return
 	}
 
-	me := NewMsgEncoder(21, c)
+	me := c.newMsgEncoder(21)
 
 	me.encodeMsgID(REQ_CONTRACT_DATA + PROTOBUF_MSG_ID)
 
@@ -3801,7 +3816,7 @@ func (c *EClient) reqContractDataProtoBuf(contractDataRequestProto *protobuf.Con
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -3809,8 +3824,8 @@ func (c *EClient) reqContractDataProtoBuf(contractDataRequestProto *protobuf.Con
 // 	##########################################################################
 
 // ReqMktDepthExchanges requests market depth exchanges.
-func (c *EClient) ReqMktDepthExchanges() {
-
+func (client *EClient) ReqMktDepthExchanges() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_MKT_DEPTH_EXCHANGES) {
 		c.reqMarketDepthExchangesProtoBuf(createMarketDepthExchangesRequestProto())
 		return
@@ -3826,21 +3841,21 @@ func (c *EClient) ReqMktDepthExchanges() {
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_MKT_DEPTH_EXCHANGES)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqMarketDepthExchangesProtoBuf(marketDepthExchangesRequestProto *protobuf.MarketDepthExchangesRequest) {
+func (c *clientSession) reqMarketDepthExchangesProtoBuf(marketDepthExchangesRequestProto *protobuf.MarketDepthExchangesRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_MKT_DEPTH_EXCHANGES + PROTOBUF_MSG_ID)
 
@@ -3852,7 +3867,7 @@ func (c *EClient) reqMarketDepthExchangesProtoBuf(marketDepthExchangesRequestPro
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqMktDepth requests the market depth for a specific contract.
@@ -3866,8 +3881,8 @@ func (c *EClient) reqMarketDepthExchangesProtoBuf(marketDepthExchangesRequestPro
 // numRows specifies the numRowsumber of market depth rows to display.
 // isSmartDepth	specifies SMART depth request.
 // mktDepthOptions is for internal use only. Use default value XYZ.
-func (c *EClient) ReqMktDepth(reqID int64, contract *Contract, numRows int, isSmartDepth bool, mktDepthOptions []TagValue) {
-
+func (client *EClient) ReqMktDepth(reqID int64, contract *Contract, numRows int, isSmartDepth bool, mktDepthOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_MKT_DEPTH) {
 		c.reqMarketDepthProtoBuf(createMarketDepthRequestProto(reqID, contract, int64(numRows), isSmartDepth, mktDepthOptions))
 		return
@@ -3897,7 +3912,7 @@ func (c *EClient) ReqMktDepth(reqID int64, contract *Contract, numRows int, isSm
 
 	const VERSION = 5
 
-	me := NewMsgEncoder(17, c)
+	me := c.newMsgEncoder(17)
 
 	// send req mkt data msg
 	me.encodeMsgID(REQ_MKT_DEPTH)
@@ -3939,10 +3954,10 @@ func (c *EClient) ReqMktDepth(reqID int64, contract *Contract, numRows int, isSm
 		me.encodeTagValues(mktDepthOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqMarketDepthProtoBuf(marketDepthRequestProto *protobuf.MarketDepthRequest) {
+func (c *clientSession) reqMarketDepthProtoBuf(marketDepthRequestProto *protobuf.MarketDepthRequest) {
 
 	reqID := NO_VALID_ID
 	if marketDepthRequestProto.ReqId != nil {
@@ -3954,7 +3969,7 @@ func (c *EClient) reqMarketDepthProtoBuf(marketDepthRequestProto *protobuf.Marke
 		return
 	}
 
-	me := NewMsgEncoder(17, c)
+	me := c.newMsgEncoder(17)
 
 	me.encodeMsgID(REQ_MKT_DEPTH + PROTOBUF_MSG_ID)
 
@@ -3966,12 +3981,12 @@ func (c *EClient) reqMarketDepthProtoBuf(marketDepthRequestProto *protobuf.Marke
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelMktDepth cancels market depth updates.
-func (c *EClient) CancelMktDepth(reqID int64, isSmartDepth bool) {
-
+func (client *EClient) CancelMktDepth(reqID int64, isSmartDepth bool) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_MKT_DEPTH) {
 		c.cancelMarketDepthProtoBuf(createCancelMarketDepthProto(reqID, isSmartDepth))
 		return
@@ -3989,7 +4004,7 @@ func (c *EClient) CancelMktDepth(reqID int64, isSmartDepth bool) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(CANCEL_MKT_DEPTH)
 	me.encodeInt(VERSION)
@@ -3999,10 +4014,10 @@ func (c *EClient) CancelMktDepth(reqID int64, isSmartDepth bool) {
 		me.encodeBool(isSmartDepth)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelMarketDepthProtoBuf(cancelMarketDepthProto *protobuf.CancelMarketDepth) {
+func (c *clientSession) cancelMarketDepthProtoBuf(cancelMarketDepthProto *protobuf.CancelMarketDepth) {
 
 	reqID := NO_VALID_ID
 	if cancelMarketDepthProto.ReqId != nil {
@@ -4014,7 +4029,7 @@ func (c *EClient) cancelMarketDepthProtoBuf(cancelMarketDepthProto *protobuf.Can
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(CANCEL_MKT_DEPTH + PROTOBUF_MSG_ID)
 
@@ -4026,7 +4041,7 @@ func (c *EClient) cancelMarketDepthProtoBuf(cancelMarketDepthProto *protobuf.Can
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -4038,8 +4053,8 @@ func (c *EClient) cancelMarketDepthProtoBuf(cancelMarketDepthProto *protobuf.Can
 //
 // If allMsgs sets to TRUE, returns all the existing bulletins for the currencyent day and any new ones.
 // If allMsgs sets to FALSE, will only return new bulletins.
-func (c *EClient) ReqNewsBulletins(allMsgs bool) {
-
+func (client *EClient) ReqNewsBulletins(allMsgs bool) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_NEWS_BULLETINS) {
 		c.reqNewsBulletinsProtoBuf(createNewsBulletinsRequestProto(allMsgs))
 		return
@@ -4052,23 +4067,23 @@ func (c *EClient) ReqNewsBulletins(allMsgs bool) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_NEWS_BULLETINS)
 	me.encodeInt(VERSION)
 	me.encodeBool(allMsgs)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqNewsBulletinsProtoBuf(newsBulletinsRequestProto *protobuf.NewsBulletinsRequest) {
+func (c *clientSession) reqNewsBulletinsProtoBuf(newsBulletinsRequestProto *protobuf.NewsBulletinsRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_NEWS_BULLETINS + PROTOBUF_MSG_ID)
 
@@ -4079,12 +4094,12 @@ func (c *EClient) reqNewsBulletinsProtoBuf(newsBulletinsRequestProto *protobuf.N
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelNewsBulletins cancels the news bulletins updates
-func (c *EClient) CancelNewsBulletins() {
-
+func (client *EClient) CancelNewsBulletins() {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_NEWS_BULLETINS) {
 		c.cancelNewsBulletinsProtoBuf(createCancelNewsBulletinsProto())
 		return
@@ -4097,22 +4112,22 @@ func (c *EClient) CancelNewsBulletins() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_NEWS_BULLETINS)
 	me.encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelNewsBulletinsProtoBuf(cancelNewsBulletinsProto *protobuf.CancelNewsBulletins) {
+func (c *clientSession) cancelNewsBulletinsProtoBuf(cancelNewsBulletinsProto *protobuf.CancelNewsBulletins) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_NEWS_BULLETINS + PROTOBUF_MSG_ID)
 
@@ -4123,7 +4138,7 @@ func (c *EClient) cancelNewsBulletinsProtoBuf(cancelNewsBulletinsProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -4133,8 +4148,8 @@ func (c *EClient) cancelNewsBulletinsProtoBuf(cancelNewsBulletinsProto *protobuf
 // ReqManagedAccts requests the list of managed accounts.
 // The result will be delivered via wrapper.ManagedAccounts().
 // This request can only be made when connected to a FA managed account.
-func (c *EClient) ReqManagedAccts() {
-
+func (client *EClient) ReqManagedAccts() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_MANAGED_ACCTS) {
 		c.reqManagedAcctsProtoBuf(createManagedAccountsRequestProto())
 		return
@@ -4147,22 +4162,22 @@ func (c *EClient) ReqManagedAccts() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_MANAGED_ACCTS)
 	me.encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqManagedAcctsProtoBuf(managedAccountsRequestProto *protobuf.ManagedAccountsRequest) {
+func (c *clientSession) reqManagedAcctsProtoBuf(managedAccountsRequestProto *protobuf.ManagedAccountsRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_MANAGED_ACCTS + PROTOBUF_MSG_ID)
 
@@ -4173,15 +4188,15 @@ func (c *EClient) reqManagedAcctsProtoBuf(managedAccountsRequestProto *protobuf.
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 
 }
 
 // RequestFA requests fa.
 // The data returns in an XML string via wrapper.ReceiveFA().
 // faData is 1->"GROUPS", 3->"ALIASES".
-func (c *EClient) RequestFA(faDataType FaDataType) {
-
+func (client *EClient) RequestFA(faDataType FaDataType) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_FA) {
 		c.reqFAProtoBuf(createFARequestProto(int64(faDataType)))
 		return
@@ -4199,23 +4214,23 @@ func (c *EClient) RequestFA(faDataType FaDataType) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_FA)
 	me.encodeInt(VERSION)
 	me.encodeInt(int(faDataType))
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqFAProtoBuf(faRequestProto *protobuf.FARequest) {
+func (c *clientSession) reqFAProtoBuf(faRequestProto *protobuf.FARequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_FA + PROTOBUF_MSG_ID)
 
@@ -4226,7 +4241,7 @@ func (c *EClient) reqFAProtoBuf(faRequestProto *protobuf.FARequest) {
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 
 }
 
@@ -4236,8 +4251,8 @@ func (c *EClient) reqFAProtoBuf(faRequestProto *protobuf.FARequest) {
 // 1 = GROUPS
 // 3 = ACCOUNT ALIASES
 // cxml is the XML string containing the new FA configuration information.
-func (c *EClient) ReplaceFA(reqID int64, faDataType FaDataType, cxml string) {
-
+func (client *EClient) ReplaceFA(reqID int64, faDataType FaDataType, cxml string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REPLACE_FA) {
 		c.replaceFAProtoBuf(createFAReplaceProto(reqID, int64(faDataType), cxml))
 		return
@@ -4255,7 +4270,7 @@ func (c *EClient) ReplaceFA(reqID int64, faDataType FaDataType, cxml string) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REPLACE_FA)
 	me.encodeInt(VERSION)
@@ -4266,10 +4281,10 @@ func (c *EClient) ReplaceFA(reqID int64, faDataType FaDataType, cxml string) {
 		me.encodeInt64(reqID)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) replaceFAProtoBuf(faReplaceProto *protobuf.FAReplace) {
+func (c *clientSession) replaceFAProtoBuf(faReplaceProto *protobuf.FAReplace) {
 
 	reqID := NO_VALID_ID
 	if faReplaceProto.ReqId != nil {
@@ -4281,7 +4296,7 @@ func (c *EClient) replaceFAProtoBuf(faReplaceProto *protobuf.FAReplace) {
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REPLACE_FA + PROTOBUF_MSG_ID)
 
@@ -4293,7 +4308,7 @@ func (c *EClient) replaceFAProtoBuf(faReplaceProto *protobuf.FAReplace) {
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -4348,8 +4363,8 @@ func (c *EClient) replaceFAProtoBuf(faReplaceProto *protobuf.FAReplace) {
 // 		1/1/1970 GMT.
 // chartOptions is for internal use only. Use default value XYZ.
 
-func (c *EClient) ReqHistoricalData(reqID int64, contract *Contract, endDateTime string, duration string, barSize string, whatToShow string, useRTH bool, formatDate int, keepUpToDate bool, chartOptions []TagValue) {
-
+func (client *EClient) ReqHistoricalData(reqID int64, contract *Contract, endDateTime string, duration string, barSize string, whatToShow string, useRTH bool, formatDate int, keepUpToDate bool, chartOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_HISTORICAL_DATA) {
 		c.reqHistoricalDataProtoBuf(createHistoricalDataRequestProto(reqID, contract, endDateTime, duration, barSize, whatToShow, useRTH, formatDate, keepUpToDate, chartOptions))
 		return
@@ -4368,7 +4383,7 @@ func (c *EClient) ReqHistoricalData(reqID int64, contract *Contract, endDateTime
 
 	const VERSION = 6
 
-	me := NewMsgEncoder(20, c)
+	me := c.newMsgEncoder(20)
 
 	me.encodeMsgID(REQ_HISTORICAL_DATA)
 
@@ -4423,10 +4438,10 @@ func (c *EClient) ReqHistoricalData(reqID int64, contract *Contract, endDateTime
 		me.encodeTagValues(chartOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqHistoricalDataProtoBuf(historicalDataRequestProto *protobuf.HistoricalDataRequest) {
+func (c *clientSession) reqHistoricalDataProtoBuf(historicalDataRequestProto *protobuf.HistoricalDataRequest) {
 
 	reqID := NO_VALID_ID
 	if historicalDataRequestProto.ReqId != nil {
@@ -4438,7 +4453,7 @@ func (c *EClient) reqHistoricalDataProtoBuf(historicalDataRequestProto *protobuf
 		return
 	}
 
-	me := NewMsgEncoder(20, c)
+	me := c.newMsgEncoder(20)
 
 	me.encodeMsgID(REQ_HISTORICAL_DATA + PROTOBUF_MSG_ID)
 
@@ -4450,14 +4465,14 @@ func (c *EClient) reqHistoricalDataProtoBuf(historicalDataRequestProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelHistoricalData cancels the update of historical data.
 // Used if an internet disconnect has occurred or the results of a query are otherwise delayed and the application is no longer interested in receiving the data.
 // reqId, the ticker ID, must be a unique value.
-func (c *EClient) CancelHistoricalData(reqID int64) {
-
+func (client *EClient) CancelHistoricalData(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_HISTORICAL_DATA) {
 		c.cancelHistoricalDataProtoBuf(createCancelHistoricalDataProto(reqID))
 		return
@@ -4470,16 +4485,16 @@ func (c *EClient) CancelHistoricalData(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_HISTORICAL_DATA)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelHistoricalDataProtoBuf(cancelHistoricalDataProto *protobuf.CancelHistoricalData) {
+func (c *clientSession) cancelHistoricalDataProtoBuf(cancelHistoricalDataProto *protobuf.CancelHistoricalData) {
 
 	reqID := NO_VALID_ID
 	if cancelHistoricalDataProto.ReqId != nil {
@@ -4491,7 +4506,7 @@ func (c *EClient) cancelHistoricalDataProtoBuf(cancelHistoricalDataProto *protob
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_HISTORICAL_DATA + PROTOBUF_MSG_ID)
 
@@ -4503,13 +4518,13 @@ func (c *EClient) cancelHistoricalDataProtoBuf(cancelHistoricalDataProto *protob
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqHeadTimeStamp request the head timestamp of assigned contract.
 // call this func to get the headmost data you can get
-func (c *EClient) ReqHeadTimeStamp(reqID int64, contract *Contract, whatToShow string, useRTH bool, formatDate int) {
-
+func (client *EClient) ReqHeadTimeStamp(reqID int64, contract *Contract, whatToShow string, useRTH bool, formatDate int) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_HEAD_TIMESTAMP) {
 		c.reqHeadTimestampProtoBuf(createHeadTimestampRequestProto(reqID, contract, whatToShow, useRTH, formatDate))
 		return
@@ -4525,7 +4540,7 @@ func (c *EClient) ReqHeadTimeStamp(reqID int64, contract *Contract, whatToShow s
 		return
 	}
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_HEAD_TIMESTAMP)
 	me.encodeInt64(reqID)
@@ -4534,10 +4549,10 @@ func (c *EClient) ReqHeadTimeStamp(reqID int64, contract *Contract, whatToShow s
 	me.encodeString(whatToShow)
 	me.encodeInt(formatDate)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqHeadTimestampProtoBuf(headTimestampRequestProto *protobuf.HeadTimestampRequest) {
+func (c *clientSession) reqHeadTimestampProtoBuf(headTimestampRequestProto *protobuf.HeadTimestampRequest) {
 
 	reqID := NO_VALID_ID
 	if headTimestampRequestProto.ReqId != nil {
@@ -4549,7 +4564,7 @@ func (c *EClient) reqHeadTimestampProtoBuf(headTimestampRequestProto *protobuf.H
 		return
 	}
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_HEAD_TIMESTAMP + PROTOBUF_MSG_ID)
 
@@ -4561,12 +4576,12 @@ func (c *EClient) reqHeadTimestampProtoBuf(headTimestampRequestProto *protobuf.H
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelHeadTimeStamp cancels the head timestamp data.
-func (c *EClient) CancelHeadTimeStamp(reqID int64) {
-
+func (client *EClient) CancelHeadTimeStamp(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_HEAD_TIMESTAMP) {
 		c.cancelHeadTimestampProtoBuf(createCancelHeadTimestampProto(reqID))
 		return
@@ -4582,15 +4597,15 @@ func (c *EClient) CancelHeadTimeStamp(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_HEAD_TIMESTAMP)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelHeadTimestampProtoBuf(cancelHeadTimestampProto *protobuf.CancelHeadTimestamp) {
+func (c *clientSession) cancelHeadTimestampProtoBuf(cancelHeadTimestampProto *protobuf.CancelHeadTimestamp) {
 
 	reqID := NO_VALID_ID
 	if cancelHeadTimestampProto.ReqId != nil {
@@ -4602,7 +4617,7 @@ func (c *EClient) cancelHeadTimestampProtoBuf(cancelHeadTimestampProto *protobuf
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_HEAD_TIMESTAMP + PROTOBUF_MSG_ID)
 
@@ -4614,12 +4629,12 @@ func (c *EClient) cancelHeadTimestampProtoBuf(cancelHeadTimestampProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqHistogramData requests histogram data.
-func (c *EClient) ReqHistogramData(reqID int64, contract *Contract, useRTH bool, timePeriod string) {
-
+func (client *EClient) ReqHistogramData(reqID int64, contract *Contract, useRTH bool, timePeriod string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_HISTOGRAM_DATA) {
 		c.reqHistogramDataProtoBuf(createHistogramDataRequestProto(reqID, contract, useRTH, timePeriod))
 		return
@@ -4635,7 +4650,7 @@ func (c *EClient) ReqHistogramData(reqID int64, contract *Contract, useRTH bool,
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_HISTOGRAM_DATA)
 	me.encodeInt64(reqID)
@@ -4643,10 +4658,10 @@ func (c *EClient) ReqHistogramData(reqID int64, contract *Contract, useRTH bool,
 	me.encodeBool(useRTH)
 	me.encodeString(timePeriod)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqHistogramDataProtoBuf(histogramDataRequestProto *protobuf.HistogramDataRequest) {
+func (c *clientSession) reqHistogramDataProtoBuf(histogramDataRequestProto *protobuf.HistogramDataRequest) {
 
 	reqID := NO_VALID_ID
 	if histogramDataRequestProto.ReqId != nil {
@@ -4658,7 +4673,7 @@ func (c *EClient) reqHistogramDataProtoBuf(histogramDataRequestProto *protobuf.H
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_HISTOGRAM_DATA + PROTOBUF_MSG_ID)
 
@@ -4670,12 +4685,12 @@ func (c *EClient) reqHistogramDataProtoBuf(histogramDataRequestProto *protobuf.H
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelHistogramData cancels histogram data.
-func (c *EClient) CancelHistogramData(reqID int64) {
-
+func (client *EClient) CancelHistogramData(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_HISTOGRAM_DATA) {
 		c.cancelHistogramDataProtoBuf(createCancelHistogramDataProto(reqID))
 		return
@@ -4691,15 +4706,15 @@ func (c *EClient) CancelHistogramData(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_HISTOGRAM_DATA)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelHistogramDataProtoBuf(cancelHistogramDataProto *protobuf.CancelHistogramData) {
+func (c *clientSession) cancelHistogramDataProtoBuf(cancelHistogramDataProto *protobuf.CancelHistogramData) {
 
 	reqID := NO_VALID_ID
 	if cancelHistogramDataProto.ReqId != nil {
@@ -4711,7 +4726,7 @@ func (c *EClient) cancelHistogramDataProtoBuf(cancelHistogramDataProto *protobuf
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_HISTOGRAM_DATA + PROTOBUF_MSG_ID)
 
@@ -4723,12 +4738,12 @@ func (c *EClient) cancelHistogramDataProtoBuf(cancelHistogramDataProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqHistoricalTicks requests historical ticks.
-func (c *EClient) ReqHistoricalTicks(reqID int64, contract *Contract, startDateTime string, endDateTime string, numberOfTicks int, whatToShow string, useRTH bool, ignoreSize bool, miscOptions []TagValue) {
-
+func (client *EClient) ReqHistoricalTicks(reqID int64, contract *Contract, startDateTime string, endDateTime string, numberOfTicks int, whatToShow string, useRTH bool, ignoreSize bool, miscOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_HISTORICAL_TICKS) {
 		c.reqHistoricalTicksProtoBuf(createHistoricalTicksRequestProto(reqID, contract, startDateTime, endDateTime, numberOfTicks, whatToShow, useRTH, ignoreSize, miscOptions))
 		return
@@ -4744,7 +4759,7 @@ func (c *EClient) ReqHistoricalTicks(reqID int64, contract *Contract, startDateT
 		return
 	}
 
-	me := NewMsgEncoder(22, c)
+	me := c.newMsgEncoder(22)
 
 	me.encodeMsgID(REQ_HISTORICAL_TICKS)
 	me.encodeInt64(reqID)
@@ -4757,10 +4772,10 @@ func (c *EClient) ReqHistoricalTicks(reqID int64, contract *Contract, startDateT
 	me.encodeBool(ignoreSize)
 	me.encodeTagValues(miscOptions)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqHistoricalTicksProtoBuf(historicalTicksRequestProto *protobuf.HistoricalTicksRequest) {
+func (c *clientSession) reqHistoricalTicksProtoBuf(historicalTicksRequestProto *protobuf.HistoricalTicksRequest) {
 
 	reqID := NO_VALID_ID
 	if historicalTicksRequestProto.ReqId != nil {
@@ -4772,7 +4787,7 @@ func (c *EClient) reqHistoricalTicksProtoBuf(historicalTicksRequestProto *protob
 		return
 	}
 
-	me := NewMsgEncoder(22, c)
+	me := c.newMsgEncoder(22)
 
 	me.encodeMsgID(REQ_HISTORICAL_TICKS + PROTOBUF_MSG_ID)
 
@@ -4784,7 +4799,7 @@ func (c *EClient) reqHistoricalTicksProtoBuf(historicalTicksRequestProto *protob
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -4792,8 +4807,8 @@ func (c *EClient) reqHistoricalTicksProtoBuf(historicalTicksRequestProto *protob
 // 	##########################################################################
 
 // ReqScannerParameters requests an XML string that describes all possible scanner queries.
-func (c *EClient) ReqScannerParameters() {
-
+func (client *EClient) ReqScannerParameters() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_SCANNER_PARAMETERS) {
 		c.reqScannerParametersProtoBuf(createScannerParametersRequestProto())
 		return
@@ -4806,22 +4821,22 @@ func (c *EClient) ReqScannerParameters() {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_SCANNER_PARAMETERS)
 	me.encodeInt(VERSION)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqScannerParametersProtoBuf(scannerParametersRequestProto *protobuf.ScannerParametersRequest) {
+func (c *clientSession) reqScannerParametersProtoBuf(scannerParametersRequestProto *protobuf.ScannerParametersRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_SCANNER_PARAMETERS + PROTOBUF_MSG_ID)
 
@@ -4833,15 +4848,15 @@ func (c *EClient) reqScannerParametersProtoBuf(scannerParametersRequestProto *pr
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqScannerSubscription subcribes a scanner that matched the subcription.
 // reqId, the ticker ID, must be a unique value.
 // scannerSubscription contains possible parameters used to filter results.
 // scannerSubscriptionOptions is for internal use only.Use default value XYZ.
-func (c *EClient) ReqScannerSubscription(reqID int64, subscription *ScannerSubscription, scannerSubscriptionOptions []TagValue, scannerSubscriptionFilterOptions []TagValue) {
-
+func (client *EClient) ReqScannerSubscription(reqID int64, subscription *ScannerSubscription, scannerSubscriptionOptions []TagValue, scannerSubscriptionFilterOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_SCANNER_SUBSCRIPTION) {
 		c.reqScannerSubscriptionProtoBuf(createScannerSubscriptionRequestProto(reqID, subscription, scannerSubscriptionOptions, scannerSubscriptionFilterOptions))
 		return
@@ -4859,7 +4874,7 @@ func (c *EClient) ReqScannerSubscription(reqID int64, subscription *ScannerSubsc
 
 	const VERSION = 4
 
-	me := NewMsgEncoder(25, c)
+	me := c.newMsgEncoder(25)
 
 	me.encodeMsgID(REQ_SCANNER_SUBSCRIPTION)
 
@@ -4898,10 +4913,10 @@ func (c *EClient) ReqScannerSubscription(reqID int64, subscription *ScannerSubsc
 		me.encodeTagValues(scannerSubscriptionOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqScannerSubscriptionProtoBuf(scannerSubscriptionRequestProto *protobuf.ScannerSubscriptionRequest) {
+func (c *clientSession) reqScannerSubscriptionProtoBuf(scannerSubscriptionRequestProto *protobuf.ScannerSubscriptionRequest) {
 
 	reqID := NO_VALID_ID
 	if scannerSubscriptionRequestProto.ReqId != nil {
@@ -4913,7 +4928,7 @@ func (c *EClient) reqScannerSubscriptionProtoBuf(scannerSubscriptionRequestProto
 		return
 	}
 
-	me := NewMsgEncoder(25, c)
+	me := c.newMsgEncoder(25)
 
 	me.encodeMsgID(REQ_SCANNER_SUBSCRIPTION + PROTOBUF_MSG_ID)
 
@@ -4925,13 +4940,13 @@ func (c *EClient) reqScannerSubscriptionProtoBuf(scannerSubscriptionRequestProto
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelScannerSubscription cancel scanner.
 // reqId is the unique ticker ID used for subscription.
-func (c *EClient) CancelScannerSubscription(reqID int64) {
-
+func (client *EClient) CancelScannerSubscription(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_SCANNER_SUBSCRIPTION) {
 		c.cancelScannerSubscriptionProtoBuf(createCancelScannerSubscriptionProto(reqID))
 		return
@@ -4944,16 +4959,16 @@ func (c *EClient) CancelScannerSubscription(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_SCANNER_SUBSCRIPTION)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelScannerSubscriptionProtoBuf(cancelScannerSubscriptionProto *protobuf.CancelScannerSubscription) {
+func (c *clientSession) cancelScannerSubscriptionProtoBuf(cancelScannerSubscriptionProto *protobuf.CancelScannerSubscription) {
 
 	reqID := NO_VALID_ID
 	if cancelScannerSubscriptionProto.ReqId != nil {
@@ -4965,7 +4980,7 @@ func (c *EClient) cancelScannerSubscriptionProtoBuf(cancelScannerSubscriptionPro
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_SCANNER_SUBSCRIPTION + PROTOBUF_MSG_ID)
 
@@ -4977,7 +4992,7 @@ func (c *EClient) cancelScannerSubscriptionProtoBuf(cancelScannerSubscriptionPro
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -5009,8 +5024,8 @@ func (c *EClient) cancelScannerSubscriptionProtoBuf(cancelScannerSubscriptionPro
 //		partially or completely outside.
 //
 // realTimeBarOptions is for internal use only. Use default value XYZ.
-func (c *EClient) ReqRealTimeBars(reqID int64, contract *Contract, barSize int, whatToShow string, useRTH bool, realTimeBarsOptions []TagValue) {
-
+func (client *EClient) ReqRealTimeBars(reqID int64, contract *Contract, barSize int, whatToShow string, useRTH bool, realTimeBarsOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_REAL_TIME_BARS) {
 		c.reqRealTimeBarsProtoBuf(createRealTimeBarsRequestProto(reqID, contract, barSize, whatToShow, useRTH, realTimeBarsOptions))
 		return
@@ -5028,7 +5043,7 @@ func (c *EClient) ReqRealTimeBars(reqID int64, contract *Contract, barSize int, 
 
 	const VERSION = 3
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_REAL_TIME_BARS)
 	me.encodeInt(VERSION)
@@ -5061,10 +5076,10 @@ func (c *EClient) ReqRealTimeBars(reqID int64, contract *Contract, barSize int, 
 		me.encodeTagValues(realTimeBarsOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqRealTimeBarsProtoBuf(realTimeBarsRequestProto *protobuf.RealTimeBarsRequest) {
+func (c *clientSession) reqRealTimeBarsProtoBuf(realTimeBarsRequestProto *protobuf.RealTimeBarsRequest) {
 
 	reqID := NO_VALID_ID
 	if realTimeBarsRequestProto.ReqId != nil {
@@ -5076,7 +5091,7 @@ func (c *EClient) reqRealTimeBarsProtoBuf(realTimeBarsRequestProto *protobuf.Rea
 		return
 	}
 
-	me := NewMsgEncoder(19, c)
+	me := c.newMsgEncoder(19)
 
 	me.encodeMsgID(REQ_REAL_TIME_BARS + PROTOBUF_MSG_ID)
 
@@ -5088,12 +5103,12 @@ func (c *EClient) reqRealTimeBarsProtoBuf(realTimeBarsRequestProto *protobuf.Rea
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelRealTimeBars cancels realtime bars.
-func (c *EClient) CancelRealTimeBars(reqID int64) {
-
+func (client *EClient) CancelRealTimeBars(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_REAL_TIME_BARS) {
 		c.cancelRealTimeBarsProtoBuf(createCancelRealTimeBarsProto(reqID))
 		return
@@ -5106,16 +5121,16 @@ func (c *EClient) CancelRealTimeBars(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_REAL_TIME_BARS)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelRealTimeBarsProtoBuf(cancelRealTimeBarsProto *protobuf.CancelRealTimeBars) {
+func (c *clientSession) cancelRealTimeBarsProtoBuf(cancelRealTimeBarsProto *protobuf.CancelRealTimeBars) {
 
 	reqID := NO_VALID_ID
 	if cancelRealTimeBarsProto.ReqId != nil {
@@ -5127,7 +5142,7 @@ func (c *EClient) cancelRealTimeBarsProtoBuf(cancelRealTimeBarsProto *protobuf.C
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(CANCEL_REAL_TIME_BARS + PROTOBUF_MSG_ID)
 
@@ -5139,7 +5154,7 @@ func (c *EClient) cancelRealTimeBarsProtoBuf(cancelRealTimeBarsProto *protobuf.C
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -5147,8 +5162,8 @@ func (c *EClient) cancelRealTimeBarsProtoBuf(cancelRealTimeBarsProto *protobuf.C
 // 	##########################################################################
 
 // ReqNewsProviders request news providers.
-func (c *EClient) ReqNewsProviders() {
-
+func (client *EClient) ReqNewsProviders() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_NEWS_PROVIDERS) {
 		c.reqNewsProvidersProtoBuf(createNewsProvidersRequestProto())
 		return
@@ -5164,21 +5179,21 @@ func (c *EClient) ReqNewsProviders() {
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_NEWS_PROVIDERS)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqNewsProvidersProtoBuf(newsProvidersRequestProto *protobuf.NewsProvidersRequest) {
+func (c *clientSession) reqNewsProvidersProtoBuf(newsProvidersRequestProto *protobuf.NewsProvidersRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_NEWS_PROVIDERS + PROTOBUF_MSG_ID)
 
@@ -5190,12 +5205,12 @@ func (c *EClient) reqNewsProvidersProtoBuf(newsProvidersRequestProto *protobuf.N
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqNewsArticle request news article.
-func (c *EClient) ReqNewsArticle(reqID int64, providerCode string, articleID string, newsArticleOptions []TagValue) {
-
+func (client *EClient) ReqNewsArticle(reqID int64, providerCode string, articleID string, newsArticleOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_NEWS_ARTICLE) {
 		c.reqNewsArticleProtoBuf(createNewsArticleRequestProto(reqID, providerCode, articleID, newsArticleOptions))
 		return
@@ -5211,7 +5226,7 @@ func (c *EClient) ReqNewsArticle(reqID int64, providerCode string, articleID str
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_NEWS_ARTICLE)
 	me.encodeInt64(reqID)
@@ -5222,10 +5237,10 @@ func (c *EClient) ReqNewsArticle(reqID int64, providerCode string, articleID str
 		me.encodeTagValues(newsArticleOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqNewsArticleProtoBuf(newsArticleRequestProto *protobuf.NewsArticleRequest) {
+func (c *clientSession) reqNewsArticleProtoBuf(newsArticleRequestProto *protobuf.NewsArticleRequest) {
 
 	reqID := NO_VALID_ID
 	if newsArticleRequestProto.ReqId != nil {
@@ -5237,7 +5252,7 @@ func (c *EClient) reqNewsArticleProtoBuf(newsArticleRequestProto *protobuf.NewsA
 		return
 	}
 
-	me := NewMsgEncoder(5, c)
+	me := c.newMsgEncoder(5)
 
 	me.encodeMsgID(REQ_NEWS_ARTICLE + PROTOBUF_MSG_ID)
 
@@ -5249,12 +5264,12 @@ func (c *EClient) reqNewsArticleProtoBuf(newsArticleRequestProto *protobuf.NewsA
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqHistoricalNews request historical news.
-func (c *EClient) ReqHistoricalNews(reqID int64, contractID int64, providerCode string, startDateTime string, endDateTime string, totalResults int64, historicalNewsOptions []TagValue) {
-
+func (client *EClient) ReqHistoricalNews(reqID int64, contractID int64, providerCode string, startDateTime string, endDateTime string, totalResults int64, historicalNewsOptions []TagValue) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_HISTORICAL_NEWS) {
 		c.reqHistoricalNewsProtoBuf(createHistoricalNewsRequestProto(reqID, contractID, providerCode, startDateTime, endDateTime, totalResults, historicalNewsOptions))
 		return
@@ -5270,7 +5285,7 @@ func (c *EClient) ReqHistoricalNews(reqID int64, contractID int64, providerCode 
 		return
 	}
 
-	me := NewMsgEncoder(8, c)
+	me := c.newMsgEncoder(8)
 
 	me.encodeMsgID(REQ_HISTORICAL_NEWS)
 	me.encodeInt64(reqID)
@@ -5284,10 +5299,10 @@ func (c *EClient) ReqHistoricalNews(reqID int64, contractID int64, providerCode 
 		me.encodeTagValues(historicalNewsOptions)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqHistoricalNewsProtoBuf(historicalNewsRequestProto *protobuf.HistoricalNewsRequest) {
+func (c *clientSession) reqHistoricalNewsProtoBuf(historicalNewsRequestProto *protobuf.HistoricalNewsRequest) {
 
 	reqID := NO_VALID_ID
 	if historicalNewsRequestProto.ReqId != nil {
@@ -5299,7 +5314,7 @@ func (c *EClient) reqHistoricalNewsProtoBuf(historicalNewsRequestProto *protobuf
 		return
 	}
 
-	me := NewMsgEncoder(8, c)
+	me := c.newMsgEncoder(8)
 
 	me.encodeMsgID(REQ_HISTORICAL_NEWS + PROTOBUF_MSG_ID)
 
@@ -5311,7 +5326,7 @@ func (c *EClient) reqHistoricalNewsProtoBuf(historicalNewsRequestProto *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 //	##########################################################################
@@ -5319,8 +5334,8 @@ func (c *EClient) reqHistoricalNewsProtoBuf(historicalNewsRequestProto *protobuf
 // 	##########################################################################
 
 // QueryDisplayGroups request the display groups in TWS.
-func (c *EClient) QueryDisplayGroups(reqID int64) {
-
+func (client *EClient) QueryDisplayGroups(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(QUERY_DISPLAY_GROUPS) {
 		c.queryDisplayGroupsProtoBuf(createQueryDisplayGroupsRequestProto(reqID))
 		return
@@ -5338,16 +5353,16 @@ func (c *EClient) QueryDisplayGroups(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(QUERY_DISPLAY_GROUPS)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) queryDisplayGroupsProtoBuf(queryDisplayGroupsRequest *protobuf.QueryDisplayGroupsRequest) {
+func (c *clientSession) queryDisplayGroupsProtoBuf(queryDisplayGroupsRequest *protobuf.QueryDisplayGroupsRequest) {
 
 	reqID := NO_VALID_ID
 	if queryDisplayGroupsRequest.ReqId != nil {
@@ -5359,7 +5374,7 @@ func (c *EClient) queryDisplayGroupsProtoBuf(queryDisplayGroupsRequest *protobuf
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(QUERY_DISPLAY_GROUPS + PROTOBUF_MSG_ID)
 
@@ -5371,14 +5386,14 @@ func (c *EClient) queryDisplayGroupsProtoBuf(queryDisplayGroupsRequest *protobuf
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // SubscribeToGroupEvents subcribes the group events.
 // reqId is the unique number associated with the notification.
 // groupId is the ID of the group, currently it is a number from 1 to 7.
-func (c *EClient) SubscribeToGroupEvents(reqID int64, groupID int) {
-
+func (client *EClient) SubscribeToGroupEvents(reqID int64, groupID int) {
+	c := client.ready.Load()
 	if c.useProtoBuf(SUBSCRIBE_TO_GROUP_EVENTS) {
 		c.subscribeToGroupEventsProtoBuf(createSubscribeToGroupEventsRequestProto(reqID, int64(groupID)))
 		return
@@ -5396,17 +5411,17 @@ func (c *EClient) SubscribeToGroupEvents(reqID int64, groupID int) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(SUBSCRIBE_TO_GROUP_EVENTS)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 	me.encodeInt(groupID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) subscribeToGroupEventsProtoBuf(subscribeToGroupEventsRequestProto *protobuf.SubscribeToGroupEventsRequest) {
+func (c *clientSession) subscribeToGroupEventsProtoBuf(subscribeToGroupEventsRequestProto *protobuf.SubscribeToGroupEventsRequest) {
 
 	reqID := NO_VALID_ID
 	if subscribeToGroupEventsRequestProto.ReqId != nil {
@@ -5418,7 +5433,7 @@ func (c *EClient) subscribeToGroupEventsProtoBuf(subscribeToGroupEventsRequestPr
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(SUBSCRIBE_TO_GROUP_EVENTS + PROTOBUF_MSG_ID)
 
@@ -5430,7 +5445,7 @@ func (c *EClient) subscribeToGroupEventsProtoBuf(subscribeToGroupEventsRequestPr
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // UpdateDisplayGroup updates the display group in TWS.
@@ -5442,8 +5457,8 @@ func (c *EClient) subscribeToGroupEventsProtoBuf(subscribeToGroupEventsRequestPr
 //	contractID@exchange - any non-combination contract.
 //		Examples: 8314@SMART for IBM SMART; 8314@ARCA for IBM @ARCA.
 //	combo = if any combo is selected.
-func (c *EClient) UpdateDisplayGroup(reqID int64, contractInfo string) {
-
+func (client *EClient) UpdateDisplayGroup(reqID int64, contractInfo string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(UPDATE_DISPLAY_GROUP) {
 		c.updateDisplayGroupProtoBuf(createUpdateDisplayGroupRequestProto(reqID, contractInfo))
 		return
@@ -5461,17 +5476,17 @@ func (c *EClient) UpdateDisplayGroup(reqID int64, contractInfo string) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(UPDATE_DISPLAY_GROUP)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 	me.encodeString(contractInfo)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) updateDisplayGroupProtoBuf(updateDisplayGroupRequestProto *protobuf.UpdateDisplayGroupRequest) {
+func (c *clientSession) updateDisplayGroupProtoBuf(updateDisplayGroupRequestProto *protobuf.UpdateDisplayGroupRequest) {
 
 	reqID := NO_VALID_ID
 	if updateDisplayGroupRequestProto.ReqId != nil {
@@ -5483,7 +5498,7 @@ func (c *EClient) updateDisplayGroupProtoBuf(updateDisplayGroupRequestProto *pro
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(UPDATE_DISPLAY_GROUP + PROTOBUF_MSG_ID)
 
@@ -5495,12 +5510,12 @@ func (c *EClient) updateDisplayGroupProtoBuf(updateDisplayGroupRequestProto *pro
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // UnsubscribeFromGroupEvents unsubcribes the display group events.
-func (c *EClient) UnsubscribeFromGroupEvents(reqID int64) {
-
+func (client *EClient) UnsubscribeFromGroupEvents(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(UNSUBSCRIBE_FROM_GROUP_EVENTS) {
 		c.unsubscribeFromGroupEventsProtoBuf(createUnsubscribeFromGroupEventsRequestProto(reqID))
 		return
@@ -5518,16 +5533,16 @@ func (c *EClient) UnsubscribeFromGroupEvents(reqID int64) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(UNSUBSCRIBE_FROM_GROUP_EVENTS)
 	me.encodeInt(VERSION)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) unsubscribeFromGroupEventsProtoBuf(unsubscribeFromGroupEventsRequestProto *protobuf.UnsubscribeFromGroupEventsRequest) {
+func (c *clientSession) unsubscribeFromGroupEventsProtoBuf(unsubscribeFromGroupEventsRequestProto *protobuf.UnsubscribeFromGroupEventsRequest) {
 
 	reqID := NO_VALID_ID
 	if unsubscribeFromGroupEventsRequestProto.ReqId != nil {
@@ -5539,7 +5554,7 @@ func (c *EClient) unsubscribeFromGroupEventsProtoBuf(unsubscribeFromGroupEventsR
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(UNSUBSCRIBE_FROM_GROUP_EVENTS + PROTOBUF_MSG_ID)
 
@@ -5551,13 +5566,13 @@ func (c *EClient) unsubscribeFromGroupEventsProtoBuf(unsubscribeFromGroupEventsR
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // VerifyRequest is just for IB's internal use.
 // Allows to provide means of verification between the TWS and third party programs.
-func (c *EClient) VerifyRequest(apiName string, apiVersion string) {
-
+func (client *EClient) VerifyRequest(apiName string, apiVersion string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(VERIFY_REQUEST) {
 		c.verifyRequestProtoBuf(createVerifyRequestProto(apiName, apiVersion))
 		return
@@ -5581,24 +5596,24 @@ func (c *EClient) VerifyRequest(apiName string, apiVersion string) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(VERIFY_REQUEST)
 	me.encodeInt(VERSION)
 	me.encodeString(apiName)
 	me.encodeString(apiVersion)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) verifyRequestProtoBuf(VerifyRequest *protobuf.VerifyRequest) {
+func (c *clientSession) verifyRequestProtoBuf(VerifyRequest *protobuf.VerifyRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(VERIFY_REQUEST + PROTOBUF_MSG_ID)
 
@@ -5610,13 +5625,13 @@ func (c *EClient) verifyRequestProtoBuf(VerifyRequest *protobuf.VerifyRequest) {
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // VerifyMessage is just for IB's internal use.
 // Allows to provide means of verification between the TWS and third party programs.
-func (c *EClient) VerifyMessage(apiData string) {
-
+func (client *EClient) VerifyMessage(apiData string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(VERIFY_MESSAGE) {
 		c.verifyMessageProtoBuf(createVerifyMessageRequestProto(apiData))
 		return
@@ -5634,23 +5649,23 @@ func (c *EClient) VerifyMessage(apiData string) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(VERIFY_MESSAGE)
 	me.encodeInt(VERSION)
 	me.encodeString(apiData)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) verifyMessageProtoBuf(verifyMessageRequestProto *protobuf.VerifyMessageRequest) {
+func (c *clientSession) verifyMessageProtoBuf(verifyMessageRequestProto *protobuf.VerifyMessageRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(VERIFY_MESSAGE + PROTOBUF_MSG_ID)
 
@@ -5662,13 +5677,13 @@ func (c *EClient) verifyMessageProtoBuf(verifyMessageRequestProto *protobuf.Veri
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // VerifyAndAuthRequest is just for IB's internal use.
 // Allows to provide means of verification between the TWS and third party programs.
-func (c *EClient) VerifyAndAuthRequest(apiName string, apiVersion string, opaqueIsvKey string) {
-
+func (client *EClient) VerifyAndAuthRequest(apiName string, apiVersion string, opaqueIsvKey string) {
+	c := client.ready.Load()
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
@@ -5687,7 +5702,7 @@ func (c *EClient) VerifyAndAuthRequest(apiName string, apiVersion string, opaque
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(VERIFY_AND_AUTH_REQUEST)
 	me.encodeInt(VERSION)
@@ -5695,13 +5710,13 @@ func (c *EClient) VerifyAndAuthRequest(apiName string, apiVersion string, opaque
 	me.encodeString(apiVersion)
 	me.encodeString(opaqueIsvKey)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // VerifyAndAuthMessage is just for IB's internal use.
 // Allows to provide means of verification between the TWS and third party programs.
-func (c *EClient) VerifyAndAuthMessage(apiData string, xyzResponse string) {
-
+func (client *EClient) VerifyAndAuthMessage(apiData string, xyzResponse string) {
+	c := client.ready.Load()
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
@@ -5714,14 +5729,14 @@ func (c *EClient) VerifyAndAuthMessage(apiData string, xyzResponse string) {
 
 	const VERSION = 1
 
-	me := NewMsgEncoder(4, c)
+	me := c.newMsgEncoder(4)
 
 	me.encodeMsgID(VERIFY_MESSAGE)
 	me.encodeInt(VERSION)
 	me.encodeString(apiData)
 	me.encodeString(xyzResponse)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqSecDefOptParams requests security definition option parameters.
@@ -5730,8 +5745,8 @@ func (c *EClient) VerifyAndAuthMessage(apiData string, xyzResponse string) {
 // underlyingSecType is the type of the underlying security, i.e. STK.
 // underlyingConId is the contract ID of the underlying security.
 // Response comes via wrapper.SecurityDefinitionOptionParameter().
-func (c *EClient) ReqSecDefOptParams(reqID int64, underlyingSymbol string, futFopExchange string, underlyingSecurityType string, underlyingContractID int64) {
-
+func (client *EClient) ReqSecDefOptParams(reqID int64, underlyingSymbol string, futFopExchange string, underlyingSecurityType string, underlyingContractID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_SEC_DEF_OPT_PARAMS) {
 		c.reqSecDefOptParamsProtoBuf(createSecDefOptParamsRequestProto(reqID, underlyingSymbol, futFopExchange, underlyingSecurityType, underlyingContractID))
 		return
@@ -5747,7 +5762,7 @@ func (c *EClient) ReqSecDefOptParams(reqID int64, underlyingSymbol string, futFo
 		return
 	}
 
-	me := NewMsgEncoder(6, c)
+	me := c.newMsgEncoder(6)
 
 	me.encodeMsgID(REQ_SEC_DEF_OPT_PARAMS)
 	me.encodeInt64(reqID)
@@ -5756,10 +5771,10 @@ func (c *EClient) ReqSecDefOptParams(reqID int64, underlyingSymbol string, futFo
 	me.encodeString(underlyingSecurityType)
 	me.encodeInt64(underlyingContractID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqSecDefOptParamsProtoBuf(secDefOptParamsRequestProto *protobuf.SecDefOptParamsRequest) {
+func (c *clientSession) reqSecDefOptParamsProtoBuf(secDefOptParamsRequestProto *protobuf.SecDefOptParamsRequest) {
 
 	reqID := NO_VALID_ID
 	if secDefOptParamsRequestProto.ReqId != nil {
@@ -5771,7 +5786,7 @@ func (c *EClient) reqSecDefOptParamsProtoBuf(secDefOptParamsRequestProto *protob
 		return
 	}
 
-	me := NewMsgEncoder(6, c)
+	me := c.newMsgEncoder(6)
 
 	me.encodeMsgID(REQ_SEC_DEF_OPT_PARAMS + PROTOBUF_MSG_ID)
 
@@ -5783,14 +5798,14 @@ func (c *EClient) reqSecDefOptParamsProtoBuf(secDefOptParamsRequestProto *protob
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqSoftDollarTiers request pre-defined Soft Dollar Tiers.
 // This is only supported for registered professional advisors and hedge and mutual funds
 // who have configured Soft Dollar Tiers in Account Management.
-func (c *EClient) ReqSoftDollarTiers(reqID int64) {
-
+func (client *EClient) ReqSoftDollarTiers(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_SOFT_DOLLAR_TIERS) {
 		c.reqSoftDollarTiersProtoBuf(createSoftDollarTiersRequestProto(reqID))
 		return
@@ -5801,15 +5816,15 @@ func (c *EClient) ReqSoftDollarTiers(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_SOFT_DOLLAR_TIERS)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqSoftDollarTiersProtoBuf(softDollarTiersRequestProto *protobuf.SoftDollarTiersRequest) {
+func (c *clientSession) reqSoftDollarTiersProtoBuf(softDollarTiersRequestProto *protobuf.SoftDollarTiersRequest) {
 
 	reqID := NO_VALID_ID
 	if softDollarTiersRequestProto.ReqId != nil {
@@ -5821,7 +5836,7 @@ func (c *EClient) reqSoftDollarTiersProtoBuf(softDollarTiersRequestProto *protob
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_SOFT_DOLLAR_TIERS + PROTOBUF_MSG_ID)
 
@@ -5833,12 +5848,12 @@ func (c *EClient) reqSoftDollarTiersProtoBuf(softDollarTiersRequestProto *protob
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqFamilyCodes requests family codes.
-func (c *EClient) ReqFamilyCodes() {
-
+func (client *EClient) ReqFamilyCodes() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_FAMILY_CODES) {
 		c.reqFamilyCodesProtoBuf(createFamilyCodesRequestProto())
 		return
@@ -5854,21 +5869,21 @@ func (c *EClient) ReqFamilyCodes() {
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_FAMILY_CODES)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqFamilyCodesProtoBuf(familyCodesRequestProto *protobuf.FamilyCodesRequest) {
+func (c *clientSession) reqFamilyCodesProtoBuf(familyCodesRequestProto *protobuf.FamilyCodesRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_FAMILY_CODES + PROTOBUF_MSG_ID)
 
@@ -5880,12 +5895,12 @@ func (c *EClient) reqFamilyCodesProtoBuf(familyCodesRequestProto *protobuf.Famil
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqMatchingSymbols requests matching symbols.
-func (c *EClient) ReqMatchingSymbols(reqID int64, pattern string) {
-
+func (client *EClient) ReqMatchingSymbols(reqID int64, pattern string) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_MATCHING_SYMBOLS) {
 		c.reqMatchingSymbolsProtoBuf(createMatchingSymbolsRequestProto(reqID, pattern))
 		return
@@ -5901,16 +5916,16 @@ func (c *EClient) ReqMatchingSymbols(reqID int64, pattern string) {
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_MATCHING_SYMBOLS)
 	me.encodeInt64(reqID)
 	me.encodeString(pattern)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqMatchingSymbolsProtoBuf(matchingSymbolsRequestProto *protobuf.MatchingSymbolsRequest) {
+func (c *clientSession) reqMatchingSymbolsProtoBuf(matchingSymbolsRequestProto *protobuf.MatchingSymbolsRequest) {
 
 	reqID := NO_VALID_ID
 	if matchingSymbolsRequestProto.ReqId != nil {
@@ -5922,7 +5937,7 @@ func (c *EClient) reqMatchingSymbolsProtoBuf(matchingSymbolsRequestProto *protob
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_MATCHING_SYMBOLS + PROTOBUF_MSG_ID)
 
@@ -5934,14 +5949,14 @@ func (c *EClient) reqMatchingSymbolsProtoBuf(matchingSymbolsRequestProto *protob
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqCompletedOrders request the completed orders.
 // If apiOnly parameter is true, then only completed orders placed from API are requested.
 // Result will be delivered via wrapper.CompletedOrder().
-func (c *EClient) ReqCompletedOrders(apiOnly bool) {
-
+func (client *EClient) ReqCompletedOrders(apiOnly bool) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_COMPLETED_ORDERS) {
 		c.reqCompletedOrdersProtoBuf(createCompletedOrdersRequestProto(apiOnly))
 		return
@@ -5952,22 +5967,22 @@ func (c *EClient) ReqCompletedOrders(apiOnly bool) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_COMPLETED_ORDERS)
 	me.encodeBool(apiOnly)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqCompletedOrdersProtoBuf(completedOrdersRequestProto *protobuf.CompletedOrdersRequest) {
+func (c *clientSession) reqCompletedOrdersProtoBuf(completedOrdersRequestProto *protobuf.CompletedOrdersRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(3, c)
+	me := c.newMsgEncoder(3)
 
 	me.encodeMsgID(REQ_COMPLETED_ORDERS + PROTOBUF_MSG_ID)
 
@@ -5979,12 +5994,12 @@ func (c *EClient) reqCompletedOrdersProtoBuf(completedOrdersRequestProto *protob
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqWshMetaData requests WSHE Meta data.
-func (c *EClient) ReqWshMetaData(reqID int64) {
-
+func (client *EClient) ReqWshMetaData(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_WSH_META_DATA) {
 		c.reqWshMetaDataProtoBuf(createWshMetaDataRequestProto(reqID))
 		return
@@ -6000,15 +6015,15 @@ func (c *EClient) ReqWshMetaData(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_WSH_META_DATA)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqWshMetaDataProtoBuf(wshMetaDataRequestProto *protobuf.WshMetaDataRequest) {
+func (c *clientSession) reqWshMetaDataProtoBuf(wshMetaDataRequestProto *protobuf.WshMetaDataRequest) {
 
 	reqID := NO_VALID_ID
 	if wshMetaDataRequestProto.ReqId != nil {
@@ -6020,7 +6035,7 @@ func (c *EClient) reqWshMetaDataProtoBuf(wshMetaDataRequestProto *protobuf.WshMe
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_WSH_META_DATA + PROTOBUF_MSG_ID)
 
@@ -6032,12 +6047,12 @@ func (c *EClient) reqWshMetaDataProtoBuf(wshMetaDataRequestProto *protobuf.WshMe
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelWshMetaData cancels WSHE Meta data.
-func (c *EClient) CancelWshMetaData(reqID int64) {
-
+func (client *EClient) CancelWshMetaData(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_WSH_META_DATA) {
 		c.cancelWshMetaDataProtoBuf(createCancelWshMetaDataProto(reqID))
 		return
@@ -6053,15 +6068,15 @@ func (c *EClient) CancelWshMetaData(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_WSH_META_DATA)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelWshMetaDataProtoBuf(cancelWshMetaDataProto *protobuf.CancelWshMetaData) {
+func (c *clientSession) cancelWshMetaDataProtoBuf(cancelWshMetaDataProto *protobuf.CancelWshMetaData) {
 
 	reqID := NO_VALID_ID
 	if cancelWshMetaDataProto.ReqId != nil {
@@ -6073,7 +6088,7 @@ func (c *EClient) cancelWshMetaDataProtoBuf(cancelWshMetaDataProto *protobuf.Can
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_WSH_META_DATA + PROTOBUF_MSG_ID)
 
@@ -6085,12 +6100,12 @@ func (c *EClient) cancelWshMetaDataProtoBuf(cancelWshMetaDataProto *protobuf.Can
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqWshEventData requests WSHE Event data.
-func (c *EClient) ReqWshEventData(reqID int64, wshEventData WshEventData) {
-
+func (client *EClient) ReqWshEventData(reqID int64, wshEventData WshEventData) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_WSH_EVENT_DATA) {
 		c.reqWshEventDataProtoBuf(createWshEventDataRequestProto(reqID, &wshEventData))
 		return
@@ -6116,7 +6131,7 @@ func (c *EClient) ReqWshEventData(reqID int64, wshEventData WshEventData) {
 		return
 	}
 
-	me := NewMsgEncoder(10, c)
+	me := c.newMsgEncoder(10)
 
 	me.encodeMsgID(REQ_WSH_EVENT_DATA)
 	me.encodeInt64(reqID)
@@ -6135,10 +6150,10 @@ func (c *EClient) ReqWshEventData(reqID int64, wshEventData WshEventData) {
 		me.encodeInt64(wshEventData.TotalLimit)
 	}
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqWshEventDataProtoBuf(wshEventDataRequestProto *protobuf.WshEventDataRequest) {
+func (c *clientSession) reqWshEventDataProtoBuf(wshEventDataRequestProto *protobuf.WshEventDataRequest) {
 
 	reqID := NO_VALID_ID
 	if wshEventDataRequestProto.ReqId != nil {
@@ -6150,7 +6165,7 @@ func (c *EClient) reqWshEventDataProtoBuf(wshEventDataRequestProto *protobuf.Wsh
 		return
 	}
 
-	me := NewMsgEncoder(10, c)
+	me := c.newMsgEncoder(10)
 
 	me.encodeMsgID(REQ_WSH_EVENT_DATA + PROTOBUF_MSG_ID)
 
@@ -6162,12 +6177,12 @@ func (c *EClient) reqWshEventDataProtoBuf(wshEventDataRequestProto *protobuf.Wsh
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelWshEventData cancels WSHE Event data.
-func (c *EClient) CancelWshEventData(reqID int64) {
-
+func (client *EClient) CancelWshEventData(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(CANCEL_WSH_EVENT_DATA) {
 		c.cancelWshEventDataProtoBuf(createCancelWshEventDataProto(reqID))
 		return
@@ -6183,15 +6198,15 @@ func (c *EClient) CancelWshEventData(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_WSH_EVENT_DATA)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) cancelWshEventDataProtoBuf(cancelWshEventDataProto *protobuf.CancelWshEventData) {
+func (c *clientSession) cancelWshEventDataProtoBuf(cancelWshEventDataProto *protobuf.CancelWshEventData) {
 
 	reqID := NO_VALID_ID
 	if cancelWshEventDataProto.ReqId != nil {
@@ -6203,7 +6218,7 @@ func (c *EClient) cancelWshEventDataProtoBuf(cancelWshEventDataProto *protobuf.C
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(CANCEL_WSH_EVENT_DATA + PROTOBUF_MSG_ID)
 
@@ -6215,12 +6230,12 @@ func (c *EClient) cancelWshEventDataProtoBuf(cancelWshEventDataProto *protobuf.C
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqUserInfo requests user info.
-func (c *EClient) ReqUserInfo(reqID int64) {
-
+func (client *EClient) ReqUserInfo(reqID int64) {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_USER_INFO) {
 		c.reqUserInfoProtoBuf(createUserInfoRequestProto(reqID))
 		return
@@ -6236,15 +6251,15 @@ func (c *EClient) ReqUserInfo(reqID int64) {
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_USER_INFO)
 	me.encodeInt64(reqID)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqUserInfoProtoBuf(userInfoRequestProto *protobuf.UserInfoRequest) {
+func (c *clientSession) reqUserInfoProtoBuf(userInfoRequestProto *protobuf.UserInfoRequest) {
 
 	reqID := NO_VALID_ID
 	if userInfoRequestProto.ReqId != nil {
@@ -6256,7 +6271,7 @@ func (c *EClient) reqUserInfoProtoBuf(userInfoRequestProto *protobuf.UserInfoReq
 		return
 	}
 
-	me := NewMsgEncoder(2, c)
+	me := c.newMsgEncoder(2)
 
 	me.encodeMsgID(REQ_USER_INFO + PROTOBUF_MSG_ID)
 
@@ -6268,12 +6283,12 @@ func (c *EClient) reqUserInfoProtoBuf(userInfoRequestProto *protobuf.UserInfoReq
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // ReqCurrentTimeInMillis requests the current system time in milliseconds on the server side.
-func (c *EClient) ReqCurrentTimeInMillis() {
-
+func (client *EClient) ReqCurrentTimeInMillis() {
+	c := client.ready.Load()
 	if c.useProtoBuf(REQ_CURRENT_TIME_IN_MILLIS) {
 		c.reqCurrentTimeInMillisProtoBuf(createCurrentTimeInMillisRequestProto())
 		return
@@ -6289,21 +6304,21 @@ func (c *EClient) ReqCurrentTimeInMillis() {
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_CURRENT_TIME_IN_MILLIS)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) reqCurrentTimeInMillisProtoBuf(currentTimeInMillisRequestProto *protobuf.CurrentTimeInMillisRequest) {
+func (c *clientSession) reqCurrentTimeInMillisProtoBuf(currentTimeInMillisRequestProto *protobuf.CurrentTimeInMillisRequest) {
 
 	if !c.IsConnected() {
 		c.wrapper.Error(NO_VALID_ID, currentTimeMillis(), NOT_CONNECTED.Code, NOT_CONNECTED.Msg, "")
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_CURRENT_TIME_IN_MILLIS + PROTOBUF_MSG_ID)
 
@@ -6315,15 +6330,16 @@ func (c *EClient) reqCurrentTimeInMillisProtoBuf(currentTimeInMillisRequestProto
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelContractData cancels contract data request.
-func (c *EClient) CancelContractData(reqID int64) {
+func (client *EClient) CancelContractData(reqID int64) {
+	c := client.ready.Load()
 	c.cancelContractDataProtoBuf(createCancelContractDataProto(reqID))
 }
 
-func (c *EClient) cancelContractDataProtoBuf(cancelContractDataProto *protobuf.CancelContractData) {
+func (c *clientSession) cancelContractDataProtoBuf(cancelContractDataProto *protobuf.CancelContractData) {
 	reqID := NO_VALID_ID
 	if cancelContractDataProto.ReqId != nil {
 		reqID = int64(*cancelContractDataProto.ReqId)
@@ -6339,7 +6355,7 @@ func (c *EClient) cancelContractDataProtoBuf(cancelContractDataProto *protobuf.C
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(CANCEL_CONTRACT_DATA + PROTOBUF_MSG_ID)
 
@@ -6351,15 +6367,16 @@ func (c *EClient) cancelContractDataProtoBuf(cancelContractDataProto *protobuf.C
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
 // CancelHistoricalTicks cancels historical ticks request.
-func (c *EClient) CancelHistoricalTicks(reqID int64) {
+func (client *EClient) CancelHistoricalTicks(reqID int64) {
+	c := client.ready.Load()
 	c.cancelHistoricalTicksProtoBuf(createCancelHistoricalTicksProto(reqID))
 }
 
-func (c *EClient) cancelHistoricalTicksProtoBuf(cancelHistoricalTicksProto *protobuf.CancelHistoricalTicks) {
+func (c *clientSession) cancelHistoricalTicksProtoBuf(cancelHistoricalTicksProto *protobuf.CancelHistoricalTicks) {
 	reqID := NO_VALID_ID
 	if cancelHistoricalTicksProto.ReqId != nil {
 		reqID = int64(*cancelHistoricalTicksProto.ReqId)
@@ -6375,7 +6392,7 @@ func (c *EClient) cancelHistoricalTicksProtoBuf(cancelHistoricalTicksProto *prot
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(CANCEL_HISTORICAL_TICKS + PROTOBUF_MSG_ID)
 
@@ -6387,10 +6404,11 @@ func (c *EClient) cancelHistoricalTicksProtoBuf(cancelHistoricalTicksProto *prot
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) ReqConfigProtoBuf(configRequestProto *protobuf.ConfigRequest) {
+func (client *EClient) ReqConfigProtoBuf(configRequestProto *protobuf.ConfigRequest) {
+	c := client.ready.Load()
 	reqID := NO_VALID_ID
 	if configRequestProto.ReqId != nil {
 		reqID = int64(*configRequestProto.ReqId)
@@ -6406,7 +6424,7 @@ func (c *EClient) ReqConfigProtoBuf(configRequestProto *protobuf.ConfigRequest) 
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(REQ_CONFIG + PROTOBUF_MSG_ID)
 
@@ -6418,10 +6436,11 @@ func (c *EClient) ReqConfigProtoBuf(configRequestProto *protobuf.ConfigRequest) 
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }
 
-func (c *EClient) UpdateConfigProtoBuf(updateConfigRequestProto *protobuf.UpdateConfigRequest) {
+func (client *EClient) UpdateConfigProtoBuf(updateConfigRequestProto *protobuf.UpdateConfigRequest) {
+	c := client.ready.Load()
 	reqID := NO_VALID_ID
 	if updateConfigRequestProto.ReqId != nil {
 		reqID = int64(*updateConfigRequestProto.ReqId)
@@ -6437,7 +6456,7 @@ func (c *EClient) UpdateConfigProtoBuf(updateConfigRequestProto *protobuf.Update
 		return
 	}
 
-	me := NewMsgEncoder(1, c)
+	me := c.newMsgEncoder(1)
 
 	me.encodeMsgID(UPDATE_CONFIG + PROTOBUF_MSG_ID)
 
@@ -6449,5 +6468,5 @@ func (c *EClient) UpdateConfigProtoBuf(updateConfigRequestProto *protobuf.Update
 
 	me.encodeProto(msg)
 
-	c.reqChan <- me.Bytes()
+	c.enqueue(me.Bytes())
 }

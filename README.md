@@ -75,6 +75,19 @@ func main() {
 
 For more information on how to use this package, please refer to the [GoDoc](https://pkg.go.dev/github.com/scmhub/ibapi) documentation.
 
+### Reconnecting
+
+You can reuse the same `EClient` after a failed connection attempt or a disconnect.
+Each attempt negotiates a new API session. Wait for `NextValidID` before sending
+requests on the new session, and reissue any subscriptions you still need.
+
+Use `ConnectContext` to bound the dial and API handshake. To interrupt startup,
+cancel that context and wait for the call to return before calling `Disconnect`.
+After startup, `Disconnect` closes the established session. The wrapper receives
+one `ConnectionClosed` callback per established session, including on a remote
+disconnect. Failed attempts and disconnects before the first connection are silent
+with respect to this callback.
+
 ## Acknowledgments
 
 - Some portions of the code were adapted from [hadrianl](https://github.com/hadrianl/ibapi). Thanks to them for their valuable work!

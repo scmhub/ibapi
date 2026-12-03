@@ -4,18 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"sync"
 	"sync/atomic"
 )
 
 // Connection is a TCPConn wrapper with lock-free statistics and minimal contention.
 type Connection struct {
-	// Connection state - protected by mutex for host/port coordination only
-	mu          sync.RWMutex
 	tcpConn     atomic.Pointer[net.TCPConn] // Lock-free pointer for maximum performance
 	wrapper     EWrapper
-	host        string
-	port        int
 	isConnected int32 // atomic: 0=disconnected, 1=connected
 
 	// Statistics - lock-free atomic counters for maximum performance
@@ -34,9 +29,10 @@ func (c *Connection) Write(bs []byte) (int, error) {
 	if err == nil {
 		atomic.AddInt64(&c.numBytesSent, int64(n))
 		atomic.AddInt64(&c.numMsgSent, 1)
+		log.Trace().Int("nBytes", n).Msg("conn write")
 	}
 	// A TCP reconnect cannot restore an API session. Its owner must create
-	// a fresh client and perform the complete API handshake before retrying.
+	// a fresh connection and perform the complete API handshake before retrying.
 	return n, err
 }
 
@@ -67,24 +63,7 @@ func (c *Connection) setConn(conn *net.TCPConn) *net.TCPConn {
 	return c.tcpConn.Swap(conn)
 }
 
-func (c *Connection) reset() {
-	// Lock-free atomic reset of statistics
-	atomic.StoreInt64(&c.numBytesSent, 0)
-	atomic.StoreInt64(&c.numBytesRecv, 0)
-	atomic.StoreInt64(&c.numMsgSent, 0)
-	atomic.StoreInt64(&c.numMsgRecv, 0)
-}
-
 func (c *Connection) connectContext(ctx context.Context, host string, port int) error {
-	// Protect host/port assignment with mutex to prevent races
-	c.mu.Lock()
-	c.host = host
-	c.port = port
-	c.mu.Unlock()
-
-	c.reset()
-
-	// Use the parameters directly instead of reading from struct to avoid races
 	address := fmt.Sprintf("%v:%v", host, port)
 	dialed, err := (&net.Dialer{}).DialContext(ctx, "tcp4", address)
 	if err != nil {
