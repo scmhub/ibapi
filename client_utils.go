@@ -462,7 +462,10 @@ func createOrderProto(order *Order) (*protobuf.Order, error) {
 		orderProto.ConditionsIgnoreRth = &order.ConditionsIgnoreRth
 	}
 	if order.ConditionsIncludeOvernight {
-		orderProto.ConditionsIncludeOvernight = &order.ConditionsIncludeOvernight
+		orderProto.ConditionsIncludeOvernight = &order.ConditionsIncludeOvernight //nolint:staticcheck // deprecated since API 1053.01, still supported by the official clients
+	}
+	if order.ConditionsIncludeEarly {
+		orderProto.ConditionsIncludeEarly = &order.ConditionsIncludeEarly
 	}
 
 	// models
@@ -571,7 +574,10 @@ func createOrderProto(order *Order) (*protobuf.Order, error) {
 		orderProto.BondAccruedInterest = &order.BondAccruedInterest
 	}
 	if order.IncludeOvernight {
-		orderProto.IncludeOvernight = &order.IncludeOvernight
+		orderProto.IncludeOvernight = &order.IncludeOvernight //nolint:staticcheck // deprecated since API 1053.01, still supported by the official clients
+	}
+	if order.IncludeEarly {
+		orderProto.IncludeEarly = &order.IncludeEarly
 	}
 	if isValidInt64Value(order.ManualOrderIndicator) {
 		val := int32(order.ManualOrderIndicator)

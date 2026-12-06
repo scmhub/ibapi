@@ -115,6 +115,9 @@ const (
 	ODD_LOT_ASK_SIZE
 	ODD_LOT_BID_EXCH
 	ODD_LOT_ASK_EXCH
+	_ // 111: not used
+	COMBO_IMPLIED_BID
+	COMBO_IMPLIED_ASK
 	NOT_SET
 )
 
@@ -234,9 +237,11 @@ var tickTypeMap = map[TickType]string{
 	ODD_LOT_ASK_SIZE:          "ODD_LOT_ASK_SIZE",
 	ODD_LOT_BID_EXCH:          "ODD_LOT_BID_EXCH",
 	ODD_LOT_ASK_EXCH:          "ODD_LOT_ASK_EXCH",
+	COMBO_IMPLIED_BID:         "COMBO_IMPLIED_BID",
+	COMBO_IMPLIED_ASK:         "COMBO_IMPLIED_ASK",
 	NOT_SET:                   "NOT_SET",
 }
 
 func IsPrice(tickType TickType) bool {
-	return tickType == BID || tickType == ASK || tickType == LAST || tickType == DELAYED_BID || tickType == DELAYED_ASK || tickType == DELAYED_LAST || tickType == ODD_LOT_BID || tickType == ODD_LOT_ASK
+	return tickType == BID || tickType == ASK || tickType == LAST || tickType == DELAYED_BID || tickType == DELAYED_ASK || tickType == DELAYED_LAST || tickType == ODD_LOT_BID || tickType == ODD_LOT_ASK || tickType == COMBO_IMPLIED_BID || tickType == COMBO_IMPLIED_ASK
 }

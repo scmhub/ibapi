@@ -533,8 +533,11 @@ func decodeOrder(orderID int64, contractProto *protobuf.Contract, orderProto *pr
 	if orderProto.ConditionsIgnoreRth != nil {
 		order.ConditionsIgnoreRth = orderProto.GetConditionsIgnoreRth()
 	}
-	if orderProto.ConditionsIncludeOvernight != nil {
-		order.ConditionsIncludeOvernight = orderProto.GetConditionsIncludeOvernight()
+	if orderProto.ConditionsIncludeOvernight != nil { //nolint:staticcheck // deprecated since API 1053.01, still supported by the official clients
+		order.ConditionsIncludeOvernight = orderProto.GetConditionsIncludeOvernight() //nolint:staticcheck // deprecated since API 1053.01, still supported by the official clients
+	}
+	if orderProto.ConditionsIncludeEarly != nil {
+		order.ConditionsIncludeEarly = orderProto.GetConditionsIncludeEarly()
 	}
 	// models
 	if orderProto.ModelCode != nil {
@@ -633,8 +636,11 @@ func decodeOrder(orderID int64, contractProto *protobuf.Contract, orderProto *pr
 	if orderProto.BondAccruedInterest != nil {
 		order.BondAccruedInterest = orderProto.GetBondAccruedInterest()
 	}
-	if orderProto.IncludeOvernight != nil {
-		order.IncludeOvernight = orderProto.GetIncludeOvernight()
+	if orderProto.IncludeOvernight != nil { //nolint:staticcheck // deprecated since API 1053.01, still supported by the official clients
+		order.IncludeOvernight = orderProto.GetIncludeOvernight() //nolint:staticcheck // deprecated since API 1053.01, still supported by the official clients
+	}
+	if orderProto.IncludeEarly != nil {
+		order.IncludeEarly = orderProto.GetIncludeEarly()
 	}
 	if orderProto.ManualOrderIndicator != nil {
 		order.ManualOrderIndicator = int64(orderProto.GetManualOrderIndicator())
@@ -820,7 +826,7 @@ func decodeTagValueList(stringStringMap map[string]string) []TagValue {
 }
 
 func decodeOrderState(orderStateProto *protobuf.OrderState) *OrderState {
-	orderState := &OrderState{}
+	orderState := NewOrderState()
 	if orderStateProto.Status != nil {
 		orderState.Status = orderStateProto.GetStatus()
 	}
@@ -908,6 +914,45 @@ func decodeOrderState(orderStateProto *protobuf.OrderState) *OrderState {
 	}
 	if orderStateProto.CompletedStatus != nil {
 		orderState.CompletedStatus = orderStateProto.GetCompletedStatus()
+	}
+	if orderStateProto.AveragePrice != nil {
+		orderState.AveragePrice = orderStateProto.GetAveragePrice()
+	}
+	if orderStateProto.SubmittedQuantity != nil {
+		orderState.SubmittedQuantity = StringToDecimal(orderStateProto.GetSubmittedQuantity())
+	}
+	if orderStateProto.CurrentPrice != nil {
+		orderState.CurrentPrice = orderStateProto.GetCurrentPrice()
+	}
+	if orderStateProto.BrokerToClientAssignedNumber != nil {
+		orderState.BrokerToClientAssignedNumber = orderStateProto.GetBrokerToClientAssignedNumber()
+	}
+	if orderStateProto.ExchangeToFund != nil {
+		orderState.ExchangeToFund = orderStateProto.GetExchangeToFund()
+	}
+	if orderStateProto.RecentSubmitModifyTime != nil {
+		orderState.RecentSubmitModifyTime = orderStateProto.GetRecentSubmitModifyTime()
+	}
+	if orderStateProto.SubmitTime != nil {
+		orderState.SubmitTime = orderStateProto.GetSubmitTime()
+	}
+	if orderStateProto.RoutingStrategy != nil {
+		orderState.RoutingStrategy = orderStateProto.GetRoutingStrategy()
+	}
+	if orderStateProto.AssignedTo != nil {
+		orderState.AssignedTo = orderStateProto.GetAssignedTo()
+	}
+	if orderStateProto.TrailingKey != nil {
+		orderState.TrailingKey = orderStateProto.GetTrailingKey()
+	}
+	if orderStateProto.CrossType != nil {
+		orderState.CrossType = orderStateProto.GetCrossType()
+	}
+	if orderStateProto.TicketOwnerSession != nil {
+		orderState.TicketOwnerSession = orderStateProto.GetTicketOwnerSession()
+	}
+	if orderStateProto.ScaleProgress != nil {
+		orderState.ScaleProgress = int64(orderStateProto.GetScaleProgress())
 	}
 	return orderState
 }

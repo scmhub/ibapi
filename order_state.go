@@ -72,6 +72,20 @@ type OrderState struct {
 
 	CompletedTime   string
 	CompletedStatus string
+
+	AveragePrice                 float64 // UNSET_FLOAT
+	SubmittedQuantity            Decimal // UNSET_DECIMAL
+	CurrentPrice                 float64 // UNSET_FLOAT
+	BrokerToClientAssignedNumber string
+	ExchangeToFund               string
+	RecentSubmitModifyTime       string
+	SubmitTime                   string
+	RoutingStrategy              string
+	AssignedTo                   string
+	TrailingKey                  string
+	CrossType                    string
+	TicketOwnerSession           string
+	ScaleProgress                int64 // UNSET_INT
 }
 
 func NewOrderState() *OrderState {
@@ -89,6 +103,10 @@ func NewOrderState() *OrderState {
 	os.MaintMarginAfterOutsideRTH = UNSET_FLOAT
 	os.EquityWithLoanAfterOutsideRTH = UNSET_FLOAT
 	os.SuggestedSize = UNSET_DECIMAL
+	os.AveragePrice = UNSET_FLOAT
+	os.SubmittedQuantity = UNSET_DECIMAL
+	os.CurrentPrice = UNSET_FLOAT
+	os.ScaleProgress = UNSET_INT
 
 	return os
 }
@@ -124,6 +142,19 @@ func (os OrderState) String() string {
 		", WarningText: ", os.WarningText,
 		", CompletedTime: ", os.CompletedTime,
 		", CompletedStatus: ", os.CompletedStatus,
+		", AveragePrice: ", FloatMaxString(os.AveragePrice),
+		", SubmittedQuantity: ", DecimalMaxString(os.SubmittedQuantity),
+		", CurrentPrice: ", FloatMaxString(os.CurrentPrice),
+		", BrokerToClientAssignedNumber: ", os.BrokerToClientAssignedNumber,
+		", ExchangeToFund: ", os.ExchangeToFund,
+		", RecentSubmitModifyTime: ", os.RecentSubmitModifyTime,
+		", SubmitTime: ", os.SubmitTime,
+		", RoutingStrategy: ", os.RoutingStrategy,
+		", AssignedTo: ", os.AssignedTo,
+		", TrailingKey: ", os.TrailingKey,
+		", CrossType: ", os.CrossType,
+		", TicketOwnerSession: ", os.TicketOwnerSession,
+		", ScaleProgress: ", IntMaxString(os.ScaleProgress),
 	)
 
 	if os.OrderAllocations != nil {
