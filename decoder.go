@@ -432,7 +432,7 @@ func (d *EDecoder) processTickPriceMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickPriceProto protobuf.TickPrice
 	err := proto.Unmarshal(msgBuf.bs, &tickPriceProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickPrice message")
+		d.protobufDecodeError(err, "failed to unmarshal TickPrice message")
 		return
 	}
 
@@ -507,7 +507,7 @@ func (d *EDecoder) processTickSizeMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickSizeProto protobuf.TickSize
 	err := proto.Unmarshal(msgBuf.bs, &tickSizeProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickSize message")
+		d.protobufDecodeError(err, "failed to unmarshal TickSize message")
 		return
 	}
 
@@ -600,7 +600,7 @@ func (d *EDecoder) processTickOptionComputationMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickOptionComputationProto protobuf.TickOptionComputation
 	err := proto.Unmarshal(msgBuf.bs, &tickOptionComputationProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickOptionComputation message")
+		d.protobufDecodeError(err, "failed to unmarshal TickOptionComputation message")
 		return
 	}
 
@@ -703,7 +703,7 @@ func (d *EDecoder) processTickGenericMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickGenericProto protobuf.TickGeneric
 	err := proto.Unmarshal(msgBuf.bs, &tickGenericProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickGeneric message")
+		d.protobufDecodeError(err, "failed to unmarshal TickGeneric message")
 		return
 	}
 
@@ -742,7 +742,7 @@ func (d *EDecoder) processTickStringMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickStringProto protobuf.TickString
 	err := proto.Unmarshal(msgBuf.bs, &tickStringProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickString message")
+		d.protobufDecodeError(err, "failed to unmarshal TickString message")
 		return
 	}
 
@@ -812,7 +812,7 @@ func (d *EDecoder) processOrderStatusMsgProtoBuf(msgBuf *MsgBuffer) {
 	var orderStatusProto protobuf.OrderStatus
 	err := proto.Unmarshal(msgBuf.bs, &orderStatusProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal OrderStatus message")
+		d.protobufDecodeError(err, "failed to unmarshal OrderStatus message")
 		return
 	}
 
@@ -894,7 +894,7 @@ func (d *EDecoder) processErrorMsgProtoBuf(msgBuf *MsgBuffer) {
 	var errorMessageProto protobuf.ErrorMessage
 	err := proto.Unmarshal(msgBuf.bs, &errorMessageProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ErrorMessage")
+		d.protobufDecodeError(err, "failed to unmarshal ErrorMessage")
 		return
 	}
 
@@ -1027,7 +1027,7 @@ func (d *EDecoder) processOpenOrderMsgProtoBuf(msgBuf *MsgBuffer) {
 	var openOrderProto protobuf.OpenOrder
 	err := proto.Unmarshal(msgBuf.bs, &openOrderProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal OpenOrder message")
+		d.protobufDecodeError(err, "failed to unmarshal OpenOrder message")
 		return
 	}
 
@@ -1071,7 +1071,7 @@ func (d *EDecoder) processAccountValueMsgProtoBuf(msgBuf *MsgBuffer) {
 	var accountValueProto protobuf.AccountValue
 	err := proto.Unmarshal(msgBuf.bs, &accountValueProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal AccountValue message")
+		d.protobufDecodeError(err, "failed to unmarshal AccountValue message")
 		return
 	}
 
@@ -1146,7 +1146,7 @@ func (d *EDecoder) processPortfolioValueMsgProtoBuf(msgBuf *MsgBuffer) {
 	var portfolioValueProto protobuf.PortfolioValue
 	err := proto.Unmarshal(msgBuf.bs, &portfolioValueProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal PortfolioValue message")
+		d.protobufDecodeError(err, "failed to unmarshal PortfolioValue message")
 		return
 	}
 
@@ -1212,7 +1212,7 @@ func (d *EDecoder) processAcctUpdateTimeMsgProtoBuf(msgBuf *MsgBuffer) {
 	var accountUpdateTimeProto protobuf.AccountUpdateTime
 	err := proto.Unmarshal(msgBuf.bs, &accountUpdateTimeProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal AccountUpdateTime message")
+		d.protobufDecodeError(err, "failed to unmarshal AccountUpdateTime message")
 		return
 	}
 
@@ -1239,7 +1239,7 @@ func (d *EDecoder) processNextValidIdMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.NextValidId
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal NextValidId")
+		d.protobufDecodeError(err, "failed to unmarshal NextValidId")
 		return
 	}
 
@@ -1397,7 +1397,7 @@ func (d *EDecoder) processContractDataMsgProtoBuf(msgBuf *MsgBuffer) {
 	var contractDataProto protobuf.ContractData
 	err := proto.Unmarshal(msgBuf.bs, &contractDataProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ContractData message")
+		d.protobufDecodeError(err, "failed to unmarshal ContractData message")
 		return
 	}
 
@@ -1589,7 +1589,7 @@ func (d *EDecoder) processBondContractDataMsgProtoBuf(msgBuf *MsgBuffer) {
 	var contractDataProto protobuf.ContractData
 	err := proto.Unmarshal(msgBuf.bs, &contractDataProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal BondContractData message")
+		d.protobufDecodeError(err, "failed to unmarshal BondContractData message")
 		return
 	}
 
@@ -1612,7 +1612,8 @@ func (d *EDecoder) processExecutionDetailsMsgProtoBuf(msgBuf *MsgBuffer) {
 	var executionDetailsProto protobuf.ExecutionDetails
 	err := proto.Unmarshal(msgBuf.Bytes(), &executionDetailsProto)
 	if err != nil {
-		log.Panic().Err(err).Msg("processExecutionDetailsMsgProtoBuf unmarshal error")
+		d.protobufDecodeError(err, "processExecutionDetailsMsgProtoBuf unmarshal error")
+		return
 	}
 
 	d.wrapper.ExecDetailsProtoBuf(&executionDetailsProto)
@@ -1651,7 +1652,7 @@ func (d *EDecoder) processMarketDepthMsgProtoBuf(msgBuf *MsgBuffer) {
 	var marketDepthProto protobuf.MarketDepth
 	err := proto.Unmarshal(msgBuf.bs, &marketDepthProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal MarketDepth message")
+		d.protobufDecodeError(err, "failed to unmarshal MarketDepth message")
 		return
 	}
 
@@ -1714,7 +1715,7 @@ func (d *EDecoder) processMarketDepthL2MsgProtoBuf(msgBuf *MsgBuffer) {
 	var marketDepthL2Proto protobuf.MarketDepthL2
 	err := proto.Unmarshal(msgBuf.bs, &marketDepthL2Proto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal MarketDepthL2 message")
+		d.protobufDecodeError(err, "failed to unmarshal MarketDepthL2 message")
 		return
 	}
 
@@ -1775,7 +1776,7 @@ func (d *EDecoder) processNewsBulletinsMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processNewsBulletinMsgProtoBuf(msgBuf *MsgBuffer) {
 	var newsBulletinProto protobuf.NewsBulletin
 	if err := proto.Unmarshal(msgBuf.bs, &newsBulletinProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal NewsBulletin message")
+		d.protobufDecodeError(err, "failed to unmarshal NewsBulletin message")
 		return
 	}
 	d.wrapper.UpdateNewsBulletinProtoBuf(&newsBulletinProto)
@@ -1815,7 +1816,7 @@ func (d *EDecoder) processManagedAccountsMsgProtoBuf(msgBuf *MsgBuffer) {
 	var managedAccountsProto protobuf.ManagedAccounts
 	err := proto.Unmarshal(msgBuf.bs, &managedAccountsProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ManagedAccounts message")
+		d.protobufDecodeError(err, "failed to unmarshal ManagedAccounts message")
 		return
 	}
 
@@ -1844,7 +1845,7 @@ func (d *EDecoder) processReceiveFAMsgProtoBuf(msgBuf *MsgBuffer) {
 	var receiveFAProto protobuf.ReceiveFA
 	err := proto.Unmarshal(msgBuf.bs, &receiveFAProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ReceiveFA message")
+		d.protobufDecodeError(err, "failed to unmarshal ReceiveFA message")
 		return
 	}
 
@@ -1906,7 +1907,7 @@ func (d *EDecoder) processHistoricalDataMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalDataMsgProtoBuf(msgBuf *MsgBuffer) {
 	var historicalDataProto protobuf.HistoricalData
 	if err := proto.Unmarshal(msgBuf.bs, &historicalDataProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalData message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalData message")
 		return
 	}
 
@@ -1935,7 +1936,7 @@ func (d *EDecoder) processHistoricalDataEndMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalDataEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var historicalDataEndProto protobuf.HistoricalDataEnd
 	if err := proto.Unmarshal(msgBuf.bs, &historicalDataEndProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalDataEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalDataEnd message")
 		return
 	}
 
@@ -1997,7 +1998,7 @@ func (d *EDecoder) processScannerDataMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processScannerDataMsgProtoBuf(msgBuf *MsgBuffer) {
 	var scannerDataProto protobuf.ScannerData
 	if err := proto.Unmarshal(msgBuf.bs, &scannerDataProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ScannerData message")
+		d.protobufDecodeError(err, "failed to unmarshal ScannerData message")
 		return
 	}
 
@@ -2042,7 +2043,7 @@ func (d *EDecoder) processScannerParametersMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processScannerParametersMsgProtoBuf(msgBuf *MsgBuffer) {
 	var scannerParametersProto protobuf.ScannerParameters
 	if err := proto.Unmarshal(msgBuf.bs, &scannerParametersProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ScannerParameters message")
+		d.protobufDecodeError(err, "failed to unmarshal ScannerParameters message")
 		return
 	}
 
@@ -2069,7 +2070,7 @@ func (d *EDecoder) processCurrentTimeMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.CurrentTime
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal CurrentTime")
+		d.protobufDecodeError(err, "failed to unmarshal CurrentTime")
 		return
 	}
 
@@ -2105,7 +2106,7 @@ func (d *EDecoder) processRealTimeBarsMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processRealTimeBarsMsgProtoBuf(msgBuf *MsgBuffer) {
 	var realTimeBarTickProto protobuf.RealTimeBarTick
 	if err := proto.Unmarshal(msgBuf.bs, &realTimeBarTickProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal RealTimeBarTick message")
+		d.protobufDecodeError(err, "failed to unmarshal RealTimeBarTick message")
 		return
 	}
 
@@ -2164,7 +2165,7 @@ func (d *EDecoder) processContractDataEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var contractDataEndProto protobuf.ContractDataEnd
 	err := proto.Unmarshal(msgBuf.bs, &contractDataEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ContractDataEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal ContractDataEnd message")
 		return
 	}
 
@@ -2190,7 +2191,8 @@ func (d *EDecoder) processOpenOrderEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var openOrdersEndProto protobuf.OpenOrdersEnd
 	err := proto.Unmarshal(msgBuf.Bytes(), &openOrdersEndProto)
 	if err != nil {
-		log.Panic().Err(err).Msg("processOpenOrderEndMsgProtoBuf unmarshal error")
+		d.protobufDecodeError(err, "processOpenOrderEndMsgProtoBuf unmarshal error")
+		return
 	}
 
 	d.wrapper.OpenOrdersEndProtoBuf(&openOrdersEndProto)
@@ -2221,7 +2223,7 @@ func (d *EDecoder) processAccountDataEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var accountDataEndProto protobuf.AccountDataEnd
 	err := proto.Unmarshal(msgBuf.bs, &accountDataEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal AccountDataEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal AccountDataEnd message")
 		return
 	}
 
@@ -2240,7 +2242,8 @@ func (d *EDecoder) processExecutionDetailsEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var executionDetailsEndProto protobuf.ExecutionDetailsEnd
 	err := proto.Unmarshal(msgBuf.Bytes(), &executionDetailsEndProto)
 	if err != nil {
-		log.Panic().Err(err).Msg("processExecutionDetailsEndMsgProtoBuf unmarshal error")
+		d.protobufDecodeError(err, "processExecutionDetailsEndMsgProtoBuf unmarshal error")
+		return
 	}
 
 	d.wrapper.ExecDetailsEndProtoBuf(&executionDetailsEndProto)
@@ -2281,7 +2284,7 @@ func (d *EDecoder) processTickSnapshotEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickSnapshotEndProto protobuf.TickSnapshotEnd
 	err := proto.Unmarshal(msgBuf.bs, &tickSnapshotEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickSnapshotEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal TickSnapshotEnd message")
 		return
 	}
 
@@ -2309,7 +2312,7 @@ func (d *EDecoder) processMarketDataTypeMsgProtoBuf(msgBuf *MsgBuffer) {
 	var marketDataTypeProto protobuf.MarketDataType
 	err := proto.Unmarshal(msgBuf.bs, &marketDataTypeProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal MarketDataType message")
+		d.protobufDecodeError(err, "failed to unmarshal MarketDataType message")
 		return
 	}
 
@@ -2347,7 +2350,7 @@ func (d *EDecoder) processCommissionAndFeesReportMsgProtoBuf(msgBuf *MsgBuffer) 
 	var commissionAndFeesReportProto protobuf.CommissionAndFeesReport
 	err := proto.Unmarshal(msgBuf.bs, &commissionAndFeesReportProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal CommissionAndFeesReport message")
+		d.protobufDecodeError(err, "failed to unmarshal CommissionAndFeesReport message")
 		return
 	}
 
@@ -2426,7 +2429,7 @@ func (d *EDecoder) processPositionMsgProtoBuf(msgBuf *MsgBuffer) {
 	var positionProto protobuf.Position
 	err := proto.Unmarshal(msgBuf.bs, &positionProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal Position message")
+		d.protobufDecodeError(err, "failed to unmarshal Position message")
 		return
 	}
 
@@ -2467,7 +2470,7 @@ func (d *EDecoder) processPositionEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var positionEndProto protobuf.PositionEnd
 	err := proto.Unmarshal(msgBuf.bs, &positionEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal PositionEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal PositionEnd message")
 		return
 	}
 
@@ -2493,7 +2496,7 @@ func (d *EDecoder) processAccountSummaryMsgProtoBuf(msgBuf *MsgBuffer) {
 	var accountSummaryProto protobuf.AccountSummary
 	err := proto.Unmarshal(msgBuf.bs, &accountSummaryProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal AccountSummary message")
+		d.protobufDecodeError(err, "failed to unmarshal AccountSummary message")
 		return
 	}
 
@@ -2542,7 +2545,7 @@ func (d *EDecoder) processAccountSummaryEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var accountSummaryEndProto protobuf.AccountSummaryEnd
 	err := proto.Unmarshal(msgBuf.bs, &accountSummaryEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal AccountSummaryEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal AccountSummaryEnd message")
 		return
 	}
 
@@ -2571,7 +2574,7 @@ func (d *EDecoder) processVerifyMessageApiMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.VerifyMessageApi
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal VerifyMessageApi")
+		d.protobufDecodeError(err, "failed to unmarshal VerifyMessageApi")
 		return
 	}
 
@@ -2599,7 +2602,7 @@ func (d *EDecoder) processVerifyCompletedMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.VerifyCompleted
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal VerifyCompleted")
+		d.protobufDecodeError(err, "failed to unmarshal VerifyCompleted")
 		return
 	}
 
@@ -2630,7 +2633,7 @@ func (d *EDecoder) processDisplayGroupListMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.DisplayGroupList
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal DisplayGroupList")
+		d.protobufDecodeError(err, "failed to unmarshal DisplayGroupList")
 		return
 	}
 
@@ -2662,7 +2665,7 @@ func (d *EDecoder) processDisplayGroupUpdatedMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.DisplayGroupUpdated
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal DisplayGroupUpdated")
+		d.protobufDecodeError(err, "failed to unmarshal DisplayGroupUpdated")
 		return
 	}
 
@@ -2733,7 +2736,7 @@ func (d *EDecoder) processPositionMultiMsgProtoBuf(msgBuf *MsgBuffer) {
 	var positionMultiProto protobuf.PositionMulti
 	err := proto.Unmarshal(msgBuf.bs, &positionMultiProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal PositionMulti message")
+		d.protobufDecodeError(err, "failed to unmarshal PositionMulti message")
 		return
 	}
 
@@ -2790,7 +2793,7 @@ func (d *EDecoder) processPositionMultiEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var positionMultiEndProto protobuf.PositionMultiEnd
 	err := proto.Unmarshal(msgBuf.bs, &positionMultiEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal PositionMultiEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal PositionMultiEnd message")
 		return
 	}
 
@@ -2824,7 +2827,7 @@ func (d *EDecoder) processAccountUpdateMultiMsgProtoBuf(msgBuf *MsgBuffer) {
 	var accountUpdateMultiProto protobuf.AccountUpdateMulti
 	err := proto.Unmarshal(msgBuf.bs, &accountUpdateMultiProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal AccountUpdateMulti message")
+		d.protobufDecodeError(err, "failed to unmarshal AccountUpdateMulti message")
 		return
 	}
 
@@ -2878,7 +2881,7 @@ func (d *EDecoder) processAccountUpdateMultiEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var accountUpdateMultiEndProto protobuf.AccountUpdateMultiEnd
 	err := proto.Unmarshal(msgBuf.bs, &accountUpdateMultiEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal AccountUpdateMultiEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal AccountUpdateMultiEnd message")
 		return
 	}
 
@@ -2925,7 +2928,7 @@ func (d *EDecoder) processSecurityDefinitionOptionalParameterMsg(msgBuf *MsgBuff
 func (d *EDecoder) processSecurityDefinitionOptionParameterMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.SecDefOptParameter
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal SecurityDefinitionOptionParameter")
+		d.protobufDecodeError(err, "failed to unmarshal SecurityDefinitionOptionParameter")
 		return
 	}
 	d.wrapper.SecDefOptParameterProtoBuf(&protoMsg)
@@ -2972,7 +2975,7 @@ func (d *EDecoder) processSecurityDefinitionOptionalParameterEndMsg(msgBuf *MsgB
 func (d *EDecoder) processSecurityDefinitionOptionParameterEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.SecDefOptParameterEnd
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal SecurityDefinitionOptionParameterEnd")
+		d.protobufDecodeError(err, "failed to unmarshal SecurityDefinitionOptionParameterEnd")
 		return
 	}
 	d.wrapper.SecDefOptParameterEndProtoBuf(&protoMsg)
@@ -3005,7 +3008,7 @@ func (d *EDecoder) processSoftDollarTiersMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processSoftDollarTiersMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.SoftDollarTiers
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal SoftDollarTierList")
+		d.protobufDecodeError(err, "failed to unmarshal SoftDollarTierList")
 		return
 	}
 
@@ -3041,7 +3044,7 @@ func (d *EDecoder) processFamilyCodesMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processFamilyCodesMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.FamilyCodes
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal FamilyCodeList")
+		d.protobufDecodeError(err, "failed to unmarshal FamilyCodeList")
 		return
 	}
 	d.wrapper.FamilyCodesProtoBuf(&protoMsg)
@@ -3087,7 +3090,7 @@ func (d *EDecoder) processSymbolSamplesMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processSymbolSamplesMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.SymbolSamples
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal SymbolSamples")
+		d.protobufDecodeError(err, "failed to unmarshal SymbolSamples")
 		return
 	}
 	d.wrapper.SymbolSamplesProtoBuf(&protoMsg)
@@ -3139,7 +3142,7 @@ func (d *EDecoder) processMktDepthExchangesMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.MarketDepthExchanges
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal MarketDepthExchanges")
+		d.protobufDecodeError(err, "failed to unmarshal MarketDepthExchanges")
 		return
 	}
 
@@ -3168,7 +3171,7 @@ func (d *EDecoder) processTickNewsMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processTickNewsMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickNewsProto protobuf.TickNews
 	if err := proto.Unmarshal(msgBuf.bs, &tickNewsProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickNews message")
+		d.protobufDecodeError(err, "failed to unmarshal TickNews message")
 		return
 	}
 	d.wrapper.TickNewsProtoBuf(&tickNewsProto)
@@ -3216,7 +3219,7 @@ func (d *EDecoder) processTickReqParamsMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickReqParamsProto protobuf.TickReqParams
 	err := proto.Unmarshal(msgBuf.bs, &tickReqParamsProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickReqParams message")
+		d.protobufDecodeError(err, "failed to unmarshal TickReqParams message")
 		return
 	}
 
@@ -3270,7 +3273,7 @@ func (d *EDecoder) processSmartComponentsMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processSmartComponentsMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.SmartComponents
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal SmartComponents")
+		d.protobufDecodeError(err, "failed to unmarshal SmartComponents")
 		return
 	}
 	d.wrapper.SmartComponentsProtoBuf(&protoMsg)
@@ -3302,7 +3305,7 @@ func (d *EDecoder) processNewsProvidersMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processNewsProvidersMsgProtoBuf(msgBuf *MsgBuffer) {
 	var newsProvidersProto protobuf.NewsProviders
 	if err := proto.Unmarshal(msgBuf.bs, &newsProvidersProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal NewsProviders message")
+		d.protobufDecodeError(err, "failed to unmarshal NewsProviders message")
 		return
 	}
 	d.wrapper.NewsProvidersProtoBuf(&newsProvidersProto)
@@ -3330,7 +3333,7 @@ func (d *EDecoder) processNewsArticleMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processNewsArticleMsgProtoBuf(msgBuf *MsgBuffer) {
 	var newsArticleProto protobuf.NewsArticle
 	if err := proto.Unmarshal(msgBuf.bs, &newsArticleProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal NewsArticle message")
+		d.protobufDecodeError(err, "failed to unmarshal NewsArticle message")
 		return
 	}
 	d.wrapper.NewsArticleProtoBuf(&newsArticleProto)
@@ -3366,7 +3369,7 @@ func (d *EDecoder) processHistoricalNewsMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalNewsMsgProtoBuf(msgBuf *MsgBuffer) {
 	var historicalNewsProto protobuf.HistoricalNews
 	if err := proto.Unmarshal(msgBuf.bs, &historicalNewsProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalNews message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalNews message")
 		return
 	}
 	d.wrapper.HistoricalNewsProtoBuf(&historicalNewsProto)
@@ -3416,7 +3419,7 @@ func (d *EDecoder) processHeadTimestampMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalNewsEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var historicalNewsEndProto protobuf.HistoricalNewsEnd
 	if err := proto.Unmarshal(msgBuf.bs, &historicalNewsEndProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalNewsEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalNewsEnd message")
 		return
 	}
 	d.wrapper.HistoricalNewsEndProtoBuf(&historicalNewsEndProto)
@@ -3436,7 +3439,7 @@ func (d *EDecoder) processHistoricalNewsEndMsgProtoBuf(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHeadTimestampMsgProtoBuf(msgBuf *MsgBuffer) {
 	var headTimestampProto protobuf.HeadTimestamp
 	if err := proto.Unmarshal(msgBuf.bs, &headTimestampProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HeadTimestamp message")
+		d.protobufDecodeError(err, "failed to unmarshal HeadTimestamp message")
 		return
 	}
 
@@ -3475,7 +3478,7 @@ func (d *EDecoder) processHistogramDataMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistogramDataMsgProtoBuf(msgBuf *MsgBuffer) {
 	var histogramDataProto protobuf.HistogramData
 	if err := proto.Unmarshal(msgBuf.bs, &histogramDataProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistogramData message")
+		d.protobufDecodeError(err, "failed to unmarshal HistogramData message")
 		return
 	}
 
@@ -3515,7 +3518,7 @@ func (d *EDecoder) processHistoricalDataUpdateMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalDataUpdateMsgProtoBuf(msgBuf *MsgBuffer) {
 	var historicalDataUpdateProto protobuf.HistoricalDataUpdate
 	if err := proto.Unmarshal(msgBuf.bs, &historicalDataUpdateProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalDataUpdate message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalDataUpdate message")
 		return
 	}
 
@@ -3546,7 +3549,7 @@ func (d *EDecoder) processRerouteMktDataReqMsgProtoBuf(msgBuf *MsgBuffer) {
 	var rerouteProto protobuf.RerouteMarketDataRequest
 	err := proto.Unmarshal(msgBuf.bs, &rerouteProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal RerouteMarketDataRequest message")
+		d.protobufDecodeError(err, "failed to unmarshal RerouteMarketDataRequest message")
 		return
 	}
 
@@ -3582,7 +3585,7 @@ func (d *EDecoder) processRerouteMktDepthReqMsgProtoBuf(msgBuf *MsgBuffer) {
 	var rerouteDepthProto protobuf.RerouteMarketDepthRequest
 	err := proto.Unmarshal(msgBuf.bs, &rerouteDepthProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal RerouteMarketDepthRequest message")
+		d.protobufDecodeError(err, "failed to unmarshal RerouteMarketDepthRequest message")
 		return
 	}
 
@@ -3625,7 +3628,7 @@ func (d *EDecoder) processMarketRuleMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processMarketRuleMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.MarketRule
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal MarketRule")
+		d.protobufDecodeError(err, "failed to unmarshal MarketRule")
 		return
 	}
 	d.wrapper.MarketRuleProtoBuf(&protoMsg)
@@ -3663,7 +3666,7 @@ func (d *EDecoder) processPnLMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processPnLMsgProtoBuf(msgBuf *MsgBuffer) {
 	var pnlProto protobuf.PnL
 	if err := proto.Unmarshal(msgBuf.bs, &pnlProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal PnL message")
+		d.protobufDecodeError(err, "failed to unmarshal PnL message")
 		return
 	}
 
@@ -3714,7 +3717,7 @@ func (d *EDecoder) processPnLSingleMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processPnLSingleMsgProtoBuf(msgBuf *MsgBuffer) {
 	var pnlSingleProto protobuf.PnLSingle
 	if err := proto.Unmarshal(msgBuf.bs, &pnlSingleProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal PnLSingle message")
+		d.protobufDecodeError(err, "failed to unmarshal PnLSingle message")
 		return
 	}
 	d.wrapper.PnLSingleProtoBuf(&pnlSingleProto)
@@ -3772,7 +3775,7 @@ func (d *EDecoder) processHistoricalTicks(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalTicksMsgProtoBuf(msgBuf *MsgBuffer) {
 	var historicalTicksProto protobuf.HistoricalTicks
 	if err := proto.Unmarshal(msgBuf.bs, &historicalTicksProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalTicks message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalTicks message")
 		return
 	}
 
@@ -3828,7 +3831,7 @@ func (d *EDecoder) processHistoricalTicksBidAsk(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalTicksBidAskMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoBA protobuf.HistoricalTicksBidAsk
 	if err := proto.Unmarshal(msgBuf.bs, &protoBA); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalTicksBidAsk message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalTicksBidAsk message")
 		return
 	}
 
@@ -3886,7 +3889,7 @@ func (d *EDecoder) processHistoricalTicksLast(msgBuf *MsgBuffer) {
 func (d *EDecoder) processHistoricalTicksLastMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoLast protobuf.HistoricalTicksLast
 	if err := proto.Unmarshal(msgBuf.bs, &protoLast); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalTicksLast message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalTicksLast message")
 		return
 	}
 
@@ -3957,7 +3960,7 @@ func (d *EDecoder) processTickByTickDataMsg(msgBuf *MsgBuffer) {
 func (d *EDecoder) processTickByTickMsgProtoBuf(msgBuf *MsgBuffer) {
 	var tickByTickDataProto protobuf.TickByTickData
 	if err := proto.Unmarshal(msgBuf.bs, &tickByTickDataProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal TickByTickData message")
+		d.protobufDecodeError(err, "failed to unmarshal TickByTickData message")
 		return
 	}
 
@@ -4029,7 +4032,7 @@ func (d *EDecoder) processOrderBoundMsgProtoBuf(msgBuf *MsgBuffer) {
 	var orderBoundProto protobuf.OrderBound
 	err := proto.Unmarshal(msgBuf.bs, &orderBoundProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal OrderBound message")
+		d.protobufDecodeError(err, "failed to unmarshal OrderBound message")
 		return
 	}
 
@@ -4135,7 +4138,8 @@ func (d *EDecoder) processCompletedOrderMsgProtoBuf(msgBuf *MsgBuffer) {
 	var completedOrderProto protobuf.CompletedOrder
 	err := proto.Unmarshal(msgBuf.Bytes(), &completedOrderProto)
 	if err != nil {
-		log.Panic().Err(err).Msg("processOpenOrderEndMsgProtoBuf unmarshal error")
+		d.protobufDecodeError(err, "processCompletedOrderMsgProtoBuf unmarshal error")
+		return
 	}
 
 	d.wrapper.CompletedOrderProtoBuf(&completedOrderProto)
@@ -4164,7 +4168,8 @@ func (d *EDecoder) processCompletedOrdersEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var completedOrdersEndProto protobuf.CompletedOrdersEnd
 	err := proto.Unmarshal(msgBuf.Bytes(), &completedOrdersEndProto)
 	if err != nil {
-		log.Panic().Err(err).Msg("processOpenOrderEndMsgProtoBuf unmarshal error")
+		d.protobufDecodeError(err, "processCompletedOrdersEndMsgProtoBuf unmarshal error")
+		return
 	}
 
 	d.wrapper.CompletedOrdersEndProtoBuf(&completedOrdersEndProto)
@@ -4192,7 +4197,7 @@ func (d *EDecoder) processReplaceFAEndMsgProtoBuf(msgBuf *MsgBuffer) {
 	var replaceFAEndProto protobuf.ReplaceFAEnd
 	err := proto.Unmarshal(msgBuf.bs, &replaceFAEndProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ReplaceFAEnd message")
+		d.protobufDecodeError(err, "failed to unmarshal ReplaceFAEnd message")
 		return
 	}
 
@@ -4213,7 +4218,7 @@ func (d *EDecoder) processReplaceFAEndMsgProtoBuf(msgBuf *MsgBuffer) {
 func (d *EDecoder) processWshMetaDataMsgProtoBuf(msgBuf *MsgBuffer) {
 	var wshMetaDataProto protobuf.WshMetaData
 	if err := proto.Unmarshal(msgBuf.bs, &wshMetaDataProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal WshMetaData message")
+		d.protobufDecodeError(err, "failed to unmarshal WshMetaData message")
 		return
 	}
 	d.wrapper.WshMetaDataProtoBuf(&wshMetaDataProto)
@@ -4241,7 +4246,7 @@ func (d *EDecoder) processWshEventData(msgBuf *MsgBuffer) {
 func (d *EDecoder) processWshEventDataMsgProtoBuf(msgBuf *MsgBuffer) {
 	var wshEventDataProto protobuf.WshEventData
 	if err := proto.Unmarshal(msgBuf.bs, &wshEventDataProto); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal WshEventData message")
+		d.protobufDecodeError(err, "failed to unmarshal WshEventData message")
 		return
 	}
 	d.wrapper.WshEventDataProtoBuf(&wshEventDataProto)
@@ -4282,7 +4287,7 @@ func (d *EDecoder) processHistoricalScheduleMsgProtoBuf(msgBuf *MsgBuffer) {
 	var historicalScheduleProto protobuf.HistoricalSchedule
 	err := proto.Unmarshal(msgBuf.bs, &historicalScheduleProto)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal HistoricalSchedule message")
+		d.protobufDecodeError(err, "failed to unmarshal HistoricalSchedule message")
 		return
 	}
 
@@ -4334,7 +4339,7 @@ func (d *EDecoder) processUserInfo(msgBuf *MsgBuffer) {
 func (d *EDecoder) processUserInfoMsgProtoBuf(msgBuf *MsgBuffer) {
 	var protoMsg protobuf.UserInfo
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal UserInfo")
+		d.protobufDecodeError(err, "failed to unmarshal UserInfo")
 		return
 	}
 	d.wrapper.UserInfoProtoBuf(&protoMsg)
@@ -4362,7 +4367,7 @@ func (d *EDecoder) processCurrentTimeInMillisMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.CurrentTimeInMillis
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal CurrentTimeMillis")
+		d.protobufDecodeError(err, "failed to unmarshal CurrentTimeMillis")
 		return
 	}
 
@@ -4380,7 +4385,7 @@ func (d *EDecoder) processConfigResponseMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.ConfigResponse
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal ConfigResponse")
+		d.protobufDecodeError(err, "failed to unmarshal ConfigResponse")
 		return
 	}
 
@@ -4391,7 +4396,7 @@ func (d *EDecoder) processUpdateConfigResponseMsgProtoBuf(msgBuf *MsgBuffer) {
 
 	var protoMsg protobuf.UpdateConfigResponse
 	if err := proto.Unmarshal(msgBuf.bs, &protoMsg); err != nil {
-		log.Error().Err(err).Msg("failed to unmarshal UpdateConfigResponse")
+		d.protobufDecodeError(err, "failed to unmarshal UpdateConfigResponse")
 		return
 	}
 
@@ -4405,4 +4410,12 @@ func (d *EDecoder) processUpdateConfigResponseMsgProtoBuf(msgBuf *MsgBuffer) {
 func (d *EDecoder) decodeLastTradeDate(msgBuf *MsgBuffer, contract *ContractDetails, isBond bool) {
 	lastTradeDateOrContractMonth := msgBuf.decodeString()
 	setLastTradeDate(lastTradeDateOrContractMonth, contract, isBond)
+}
+
+// protobufDecodeError drops a protobuf message that cannot be parsed and reports
+// ERROR_DECODING_PROTOBUF to the wrapper, as the official clients do, instead of
+// stopping the session.
+func (d *EDecoder) protobufDecodeError(err error, msg string) {
+	log.Error().Err(err).Msg(msg)
+	d.wrapper.Error(NO_VALID_ID, currentTimeMillis(), ERROR_DECODING_PROTOBUF.Code, ERROR_DECODING_PROTOBUF.Msg, "")
 }

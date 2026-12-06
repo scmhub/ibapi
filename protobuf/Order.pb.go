@@ -180,18 +180,22 @@ type Order struct {
 	CustomerAccount             *string  `protobuf:"bytes,132,opt,name=customerAccount,proto3,oneof" json:"customerAccount,omitempty"`
 	ProfessionalCustomer        *bool    `protobuf:"varint,133,opt,name=professionalCustomer,proto3,oneof" json:"professionalCustomer,omitempty"`
 	BondAccruedInterest         *string  `protobuf:"bytes,134,opt,name=bondAccruedInterest,proto3,oneof" json:"bondAccruedInterest,omitempty"`
-	IncludeOvernight            *bool    `protobuf:"varint,135,opt,name=includeOvernight,proto3,oneof" json:"includeOvernight,omitempty"`
-	ManualOrderIndicator        *int32   `protobuf:"varint,136,opt,name=manualOrderIndicator,proto3,oneof" json:"manualOrderIndicator,omitempty"`
-	Submitter                   *string  `protobuf:"bytes,137,opt,name=submitter,proto3,oneof" json:"submitter,omitempty"`
-	Deactivate                  *bool    `protobuf:"varint,138,opt,name=deactivate,proto3,oneof" json:"deactivate,omitempty"`
-	PostOnly                    *bool    `protobuf:"varint,139,opt,name=postOnly,proto3,oneof" json:"postOnly,omitempty"`
-	AllowPreOpen                *bool    `protobuf:"varint,140,opt,name=allowPreOpen,proto3,oneof" json:"allowPreOpen,omitempty"`
-	IgnoreOpenAuction           *bool    `protobuf:"varint,141,opt,name=ignoreOpenAuction,proto3,oneof" json:"ignoreOpenAuction,omitempty"`
-	SeekPriceImprovement        *int32   `protobuf:"varint,142,opt,name=seekPriceImprovement,proto3,oneof" json:"seekPriceImprovement,omitempty"`
-	WhatIfType                  *int32   `protobuf:"varint,143,opt,name=whatIfType,proto3,oneof" json:"whatIfType,omitempty"`
+	// Deprecated: Marked as deprecated in Order.proto.
+	IncludeOvernight     *bool   `protobuf:"varint,135,opt,name=includeOvernight,proto3,oneof" json:"includeOvernight,omitempty"` // use includeEarly
+	ManualOrderIndicator *int32  `protobuf:"varint,136,opt,name=manualOrderIndicator,proto3,oneof" json:"manualOrderIndicator,omitempty"`
+	Submitter            *string `protobuf:"bytes,137,opt,name=submitter,proto3,oneof" json:"submitter,omitempty"`
+	Deactivate           *bool   `protobuf:"varint,138,opt,name=deactivate,proto3,oneof" json:"deactivate,omitempty"`
+	PostOnly             *bool   `protobuf:"varint,139,opt,name=postOnly,proto3,oneof" json:"postOnly,omitempty"`
+	AllowPreOpen         *bool   `protobuf:"varint,140,opt,name=allowPreOpen,proto3,oneof" json:"allowPreOpen,omitempty"`
+	IgnoreOpenAuction    *bool   `protobuf:"varint,141,opt,name=ignoreOpenAuction,proto3,oneof" json:"ignoreOpenAuction,omitempty"`
+	SeekPriceImprovement *int32  `protobuf:"varint,142,opt,name=seekPriceImprovement,proto3,oneof" json:"seekPriceImprovement,omitempty"`
+	WhatIfType           *int32  `protobuf:"varint,143,opt,name=whatIfType,proto3,oneof" json:"whatIfType,omitempty"`
 	// hedge orders
-	HedgeMaxSize               *int32 `protobuf:"varint,144,opt,name=hedgeMaxSize,proto3,oneof" json:"hedgeMaxSize,omitempty"`
-	ConditionsIncludeOvernight *bool  `protobuf:"varint,145,opt,name=conditionsIncludeOvernight,proto3,oneof" json:"conditionsIncludeOvernight,omitempty"`
+	HedgeMaxSize *int32 `protobuf:"varint,144,opt,name=hedgeMaxSize,proto3,oneof" json:"hedgeMaxSize,omitempty"`
+	// Deprecated: Marked as deprecated in Order.proto.
+	ConditionsIncludeOvernight *bool `protobuf:"varint,145,opt,name=conditionsIncludeOvernight,proto3,oneof" json:"conditionsIncludeOvernight,omitempty"` // use conditionsIncludeEarly
+	IncludeEarly               *bool `protobuf:"varint,146,opt,name=includeEarly,proto3,oneof" json:"includeEarly,omitempty"`
+	ConditionsIncludeEarly     *bool `protobuf:"varint,147,opt,name=conditionsIncludeEarly,proto3,oneof" json:"conditionsIncludeEarly,omitempty"`
 	unknownFields              protoimpl.UnknownFields
 	sizeCache                  protoimpl.SizeCache
 }
@@ -1164,6 +1168,7 @@ func (x *Order) GetBondAccruedInterest() string {
 	return ""
 }
 
+// Deprecated: Marked as deprecated in Order.proto.
 func (x *Order) GetIncludeOvernight() bool {
 	if x != nil && x.IncludeOvernight != nil {
 		return *x.IncludeOvernight
@@ -1234,9 +1239,24 @@ func (x *Order) GetHedgeMaxSize() int32 {
 	return 0
 }
 
+// Deprecated: Marked as deprecated in Order.proto.
 func (x *Order) GetConditionsIncludeOvernight() bool {
 	if x != nil && x.ConditionsIncludeOvernight != nil {
 		return *x.ConditionsIncludeOvernight
+	}
+	return false
+}
+
+func (x *Order) GetIncludeEarly() bool {
+	if x != nil && x.IncludeEarly != nil {
+		return *x.IncludeEarly
+	}
+	return false
+}
+
+func (x *Order) GetConditionsIncludeEarly() bool {
+	if x != nil && x.ConditionsIncludeEarly != nil {
+		return *x.ConditionsIncludeEarly
 	}
 	return false
 }
@@ -1245,7 +1265,7 @@ var File_Order_proto protoreflect.FileDescriptor
 
 const file_Order_proto_rawDesc = "" +
 	"\n" +
-	"\vOrder.proto\x12\bprotobuf\x1a\x14OrderCondition.proto\x1a\x14SoftDollarTier.proto\"\xcfL\n" +
+	"\vOrder.proto\x12\bprotobuf\x1a\x14OrderCondition.proto\x1a\x14SoftDollarTier.proto\"\xedM\n" +
 	"\x05Order\x12\x1f\n" +
 	"\bclientId\x18\x01 \x01(\x05H\x00R\bclientId\x88\x01\x01\x12\x1d\n" +
 	"\aorderId\x18\x02 \x01(\x05H\x01R\aorderId\x88\x01\x01\x12\x1b\n" +
@@ -1398,8 +1418,8 @@ const file_Order_proto_rawDesc = "" +
 	"\x0fmidOffsetAtHalf\x18\x83\x01 \x01(\x01H~R\x0fmidOffsetAtHalf\x88\x01\x01\x12.\n" +
 	"\x0fcustomerAccount\x18\x84\x01 \x01(\tH\x7fR\x0fcustomerAccount\x88\x01\x01\x129\n" +
 	"\x14professionalCustomer\x18\x85\x01 \x01(\bH\x80\x01R\x14professionalCustomer\x88\x01\x01\x127\n" +
-	"\x13bondAccruedInterest\x18\x86\x01 \x01(\tH\x81\x01R\x13bondAccruedInterest\x88\x01\x01\x121\n" +
-	"\x10includeOvernight\x18\x87\x01 \x01(\bH\x82\x01R\x10includeOvernight\x88\x01\x01\x129\n" +
+	"\x13bondAccruedInterest\x18\x86\x01 \x01(\tH\x81\x01R\x13bondAccruedInterest\x88\x01\x01\x125\n" +
+	"\x10includeOvernight\x18\x87\x01 \x01(\bB\x02\x18\x01H\x82\x01R\x10includeOvernight\x88\x01\x01\x129\n" +
 	"\x14manualOrderIndicator\x18\x88\x01 \x01(\x05H\x83\x01R\x14manualOrderIndicator\x88\x01\x01\x12#\n" +
 	"\tsubmitter\x18\x89\x01 \x01(\tH\x84\x01R\tsubmitter\x88\x01\x01\x12%\n" +
 	"\n" +
@@ -1412,8 +1432,10 @@ const file_Order_proto_rawDesc = "" +
 	"\n" +
 	"whatIfType\x18\x8f\x01 \x01(\x05H\x8a\x01R\n" +
 	"whatIfType\x88\x01\x01\x12)\n" +
-	"\fhedgeMaxSize\x18\x90\x01 \x01(\x05H\x8b\x01R\fhedgeMaxSize\x88\x01\x01\x12E\n" +
-	"\x1aconditionsIncludeOvernight\x18\x91\x01 \x01(\bH\x8c\x01R\x1aconditionsIncludeOvernight\x88\x01\x01\x1a=\n" +
+	"\fhedgeMaxSize\x18\x90\x01 \x01(\x05H\x8b\x01R\fhedgeMaxSize\x88\x01\x01\x12I\n" +
+	"\x1aconditionsIncludeOvernight\x18\x91\x01 \x01(\bB\x02\x18\x01H\x8c\x01R\x1aconditionsIncludeOvernight\x88\x01\x01\x12)\n" +
+	"\fincludeEarly\x18\x92\x01 \x01(\bH\x8d\x01R\fincludeEarly\x88\x01\x01\x12=\n" +
+	"\x16conditionsIncludeEarly\x18\x93\x01 \x01(\bH\x8e\x01R\x16conditionsIncludeEarly\x88\x01\x01\x1a=\n" +
 	"\x0fAlgoParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aJ\n" +
@@ -1578,7 +1600,9 @@ const file_Order_proto_rawDesc = "" +
 	"\x15_seekPriceImprovementB\r\n" +
 	"\v_whatIfTypeB\x0f\n" +
 	"\r_hedgeMaxSizeB\x1d\n" +
-	"\x1b_conditionsIncludeOvernightB\fZ\n" +
+	"\x1b_conditionsIncludeOvernightB\x0f\n" +
+	"\r_includeEarlyB\x19\n" +
+	"\x17_conditionsIncludeEarlyB\fZ\n" +
 	".;protobufb\x06proto3"
 
 var (

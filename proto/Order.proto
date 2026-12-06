@@ -196,7 +196,7 @@ message Order {
     optional string customerAccount = 132;
     optional bool professionalCustomer = 133;
     optional string bondAccruedInterest = 134;
-    optional bool includeOvernight = 135;
+    optional bool includeOvernight = 135 [deprecated = true]; // use includeEarly
     optional int32 manualOrderIndicator = 136;
     optional string submitter = 137;
     optional bool deactivate = 138;
@@ -209,5 +209,7 @@ message Order {
     // hedge orders
     optional int32 hedgeMaxSize = 144;
 
-    optional bool conditionsIncludeOvernight = 145;
+    optional bool conditionsIncludeOvernight = 145 [deprecated = true]; // use conditionsIncludeEarly
+    optional bool includeEarly = 146;
+    optional bool conditionsIncludeEarly = 147;
 }

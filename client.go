@@ -2508,8 +2508,16 @@ func (c *clientSession) validateOrderParameters(order *protobuf.Order) string {
 	}
 
 	if c.serverVersion < UNIFIED_VERSION_COND_ORDER_WITH_OVERNIGHT_PARAM {
-		if order.ConditionsIncludeOvernight != nil {
+		if order.ConditionsIncludeOvernight != nil { //nolint:staticcheck // deprecated since API 1053.01, still supported by the official clients
 			return "conditionsIncludeOvernight"
+		}
+	}
+	if c.serverVersion < UNIFIED_VERSION_EARLY_SESSION {
+		if order.IncludeEarly != nil {
+			return "includeEarly"
+		}
+		if order.ConditionsIncludeEarly != nil {
+			return "conditionsIncludeEarly"
 		}
 	}
 	return ""

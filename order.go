@@ -196,7 +196,8 @@ type Order struct {
 	Conditions                 []OrderCondition
 	ConditionsCancelOrder      bool
 	ConditionsIgnoreRth        bool
-	ConditionsIncludeOvernight bool
+	ConditionsIncludeOvernight bool // Deprecated: use ConditionsIncludeEarly.
+	ConditionsIncludeEarly     bool
 
 	// ext operator
 	ExtOperator string
@@ -240,7 +241,8 @@ type Order struct {
 	CustomerAccount          string
 	ProfessionalCustomer     bool
 	BondAccruedInterest      string
-	IncludeOvernight         bool
+	IncludeOvernight         bool // Deprecated: use IncludeEarly.
+	IncludeEarly             bool
 	ManualOrderIndicator     int64 `default:"UNSET_INT"`
 	Submitter                string
 	PostOnly                 bool
