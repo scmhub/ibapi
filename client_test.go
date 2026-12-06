@@ -819,7 +819,7 @@ func TestConfigOperations(t *testing.T) {
 }
 
 func TestOrderParentChildOperations(t *testing.T) {
-	ib := setupIBClient(t)
+	ib := setupIBClient(t).ready.Load()
 	parentint64 := nextID()
 	childint64 := nextID()
 	ib.placeOrderProtoBuf(CreatePlaceOrderRequest(parentint64, IBMStockAtSmart(), LimitOrderProto("BUY", StringToDecimal("100"), 40, false)))
@@ -828,14 +828,14 @@ func TestOrderParentChildOperations(t *testing.T) {
 }
 
 func TestNewsOperationsProto(t *testing.T) {
-	ib := setupIBClient(t)
+	ib := setupIBClient(t).ready.Load()
 	ib.reqHistoricalNewsProtoBuf(HistoricalNewsRequestWithEndTime(10001))
 	time.Sleep(1 * time.Second)
 	ib.reqHistoricalNewsProtoBuf(HistoricalNewsRequestWithStartTime(10002))
 }
 
 func TestTickDataOperationsProto(t *testing.T) {
-	ib := setupIBClient(t)
+	ib := setupIBClient(t).ready.Load()
 	ib.reqMarketDataProtoBuf(OddLotBidAskQuotesRequest(20001, IBMStockAtSmart()))
 	time.Sleep(10 * time.Second)
 	ib.cancelMarketDataProtoBuf(CancelMarketDataRequest(20001))

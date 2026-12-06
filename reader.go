@@ -77,7 +77,11 @@ func EReader(ctx context.Context, cancel context.CancelFunc, scanner *bufio.Scan
 
 				// successful scan → queue for decode
 				msgBytes := slices.Clone(scanner.Bytes())
-				msgChan <- msgBytes
+				select {
+				case msgChan <- msgBytes:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}()
