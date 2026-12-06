@@ -62,3 +62,5 @@ A protobuf message that fails to parse is dropped and reported via `d.protobufDe
 ### Syncing with the official API
 
 Versions follow the official TWS API (e.g. `v0.10.50` ↔ 10.50): never create a tag or release as part of a code change, the maintainer picks the version. The Python client (`source/pythonclient/ibapi` in `InteractiveBrokers/tws-api`) is the reference; check the C++/Java clients for details it leaves out (e.g. `IsPrice` follows C++ `EWrapper.h`, tick type IDs follow Java `TickType.java`).
+
+Sync one official release at a time: list the official tags between the current version and the target (e.g. `1053.01`, `1054.01`, `1055.01`) and open one PR per release, in order, so each merge leaves a commit the maintainer can tag with the matching version. Never port several releases in one PR. When a release has nothing to port to Go (e.g. 1051.01 was C++/COM only), say so instead of skipping it, so its version can be tagged on the current commit.
